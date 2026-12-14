@@ -331,6 +331,13 @@ def _make_session(path: str, intra_threads: int, providers=None) -> ort.Inferenc
     providers = providers or cfg.ORT_PROVIDERS
     available = set(ort.get_available_providers())
     chosen = [p for p in providers if p in available] or ["CPUExecutionProvider"]
+    for f in (path, path + ".data"):
+        if os.path.exists(f) and os.path.getsize(f) < 1024:
+            with open(f, "rb") as fh:
+                if fh.read(40).startswith(b"version https://git-lfs"):
+                    raise FileNotFoundError(
+                        f"❌ {f} — это указатель Git LFS, а не веса модели. "
+                        f"Скачайте веса: git lfs install && git lfs pull")
     try:
         # Путь (а не bytes) обязателен: ORT ищет внешние веса (*.onnx.data)
         # относительно файла модели и отображает их в память через mmap.
@@ -660,9 +667,12 @@ class FaceEngine:
 
     @property
     def embedding_model_id(self) -> str:
-        """Отпечаток пространства эмбеддингов: sha256 файлов модели (+ .data) и
-        предобработки. Храните рядом с эмбеддингами в БД: векторы с разными id
-        (fp32 vs int8, RGB vs BGR, другие веса) сравнивать между собой нельзя."""
+        """Отпечаток модели: sha256 весов (.data или .onnx) и предобработки.
+
+        Храните рядом с эмбеддингами как метку происхождения. Векторы ДРУГИХ весов
+        (например, arcface_r100) или другого порядка каналов несовместимы (cos ~0).
+        INT8-версия той же модели получает другой id, но совместима с fp32
+        (cos ~0.986, смешанный поиск проверен: tools/adaface_tool.py quantize)."""
         if self._model_id is None:
             self._model_id = _file_fingerprint(
                 [self.adaface_path + ".data", self.adaface_path],

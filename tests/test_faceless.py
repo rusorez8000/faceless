@@ -395,7 +395,8 @@ def test_embedding_model_id(engine):
     assert other != mid                                   # RGB и BGR — разные пространства
 
 
-def test_missing_external_data_gives_clear_error(tmp_path):
+def test_missing_external_data_gives_clear_error(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)   # onnx проверяет location относительно текущей папки
     onnx = pytest.importorskip("onnx")
     from onnx import TensorProto, helper, numpy_helper
     w = numpy_helper.from_array(np.ones((512, 3 * 112 * 112), np.float32), "w")
@@ -415,7 +416,8 @@ def test_missing_external_data_gives_clear_error(tmp_path):
         core._make_session(path, 1)
 
 
-def test_make_dynamic_fixes_hardcoded_reshape(tmp_path):
+def test_make_dynamic_fixes_hardcoded_reshape(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)   # onnx проверяет location относительно текущей папки
     onnx = pytest.importorskip("onnx")
     import argparse
     from onnx import TensorProto, helper, numpy_helper

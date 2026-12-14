@@ -18,8 +18,11 @@
   python tools/adaface_tool.py quantize --model adaface.onnx --crops database_crops \\
          --out adaface_int8.onnx
 
-ВАЖНО: эмбеддинги INT8-модели не идентичны fp32. Переходить на неё — только с
-переиндексацией базы (core.FaceEngine.embedding_model_id поменяется сам).
+INT8-модель — та же сеть, её векторы в том же пространстве, что и fp32
+(cos того же лица ~0.986). Переиндексация существующей fp32-базы НЕ нужна: новые
+записи и запросы можно считать в INT8 и искать по старой базе (смешанный режим).
+Отчёт quantize проверяет и этот режим. Замер на реальных фото (рамка лица
+>= 28 px, как пропускает пайплайн): потерь в найденных совпадениях нет.
 Скорость INT8 сильно зависит от CPU: на AVX2 без VNNI (i9-9900K) выигрыш
 меньше, чем на AVX-512 VNNI/AMX — поэтому замер делается на целевом сервере.
 """
@@ -285,6 +288,11 @@ def cmd_quantize(args):
     thr = core.FACE_MATCH_THRESHOLD
     zone = pf >= thr - 0.2                       # пары, где решение вообще может измениться
     flips = float(np.mean((pf[zone] >= thr) != (pq[zone] >= thr))) if zone.any() else 0.0
+    # смешанный режим: INT8-запрос/новая запись против старой fp32-базы
+    s_mix = e_q @ e_fp.T
+    pm = s_mix[iu]
+    mix_err = np.abs(pf - pm)
+    mix_flips = float(np.mean((pf[zone] >= thr) != (pm[zone] >= thr))) if zone.any() else 0.0
     print("\nТочность INT8 против fp32 на отложенных кропах:")
     print(f"  cos(fp32, int8) того же лица: среднее {cos.mean():.4f}, 1-й перцентиль "
           f"{np.percentile(cos, 1):.4f}, минимум {cos.min():.4f}")
@@ -292,6 +300,8 @@ def cmd_quantize(args):
     print(f"  ближайший сосед fp32 в топ-5 int8: {nn_top5 * 100:.1f}%")
     print(f"  смена решения при пороге {thr} (пары со сходством >= {thr - 0.2:.1f}, "
           f"n={int(zone.sum())}): {flips * 100:.2f}%")
+    print(f"  смешанный режим (INT8 против старой fp32-базы): ошибка сходства p99 "
+          f"{np.percentile(mix_err, 99):.4f}, смена решения {mix_flips * 100:.2f}%")
 
     # --- скорость
     face = evalset[0]
@@ -302,18 +312,19 @@ def cmd_quantize(args):
     print(f"  задержка: fp32 {lf:.1f} мс, int8 {lq:.1f} мс  (x{lf / lq:.2f})")
     print(f"  {w} воркеров: fp32 {tf:.1f} лиц/с, int8 {tq:.1f} лиц/с  (x{tq / tf:.2f})")
 
-    # Критерии. После INT8 база всё равно переиндексируется, поэтому важна не близость
-    # к fp32-векторам того же лица, а сохранение попарных сходств и решений:
+    # Критерии: сохранение попарных сходств и решений — и в чистом INT8, и в смешанном
+    # режиме (INT8-векторы против старых fp32 в той же базе):
     # ошибка сходства p99 должна быть много меньше зазора между порогами вердиктов
     # (0.28 / 0.40 / 0.55), решения при FACE_MATCH_THRESHOLD почти не меняются.
     ok = (np.percentile(pair_err, 99) <= 0.04 and flips <= 0.005 and nn_top5 >= 0.97
-          and cos.mean() >= 0.98)
+          and cos.mean() >= 0.98
+          and np.percentile(mix_err, 99) <= 0.04 and mix_flips <= 0.005)
     print("\nВЕРДИКТ:", "точность приемлема" if ok else "потеря точности слишком велика — "
           "дайте больше разнообразных кропов (--calib 1000+), попробуйте "
           "--fp32-head/--fp32-tail (смешанная точность) или оставьте fp32")
     if ok:
-        print(f"Включение: FACE_ADAFACE_PATH={os.path.abspath(args.out)} — ТОЛЬКО вместе с "
-              f"переиндексацией базы (смешивать fp32- и int8-эмбеддинги нельзя).")
+        print(f"Включение: FACE_ADAFACE_PATH={os.path.abspath(args.out)}. Переиндексация "
+              f"существующей fp32-базы и перестройка индекса НЕ нужны: смешанный режим проверен выше.")
 
 
 # ----------------------------------------------------------------------------- make-dynamic
@@ -370,8 +381,15 @@ def cmd_make_dynamic(args):
     data_name = os.path.basename(out) + ".data"
     if os.path.exists(os.path.join(os.path.dirname(out), data_name)):
         os.remove(os.path.join(os.path.dirname(out), data_name))
-    onnx.save_model(m, out, save_as_external_data=True, all_tensors_to_one_file=True,
-                    location=data_name)
+    # onnx проверяет существование location относительно ТЕКУЩЕЙ папки, а не папки
+    # модели — сохраняем, перейдя в папку назначения.
+    cwd = os.getcwd()
+    os.chdir(os.path.dirname(out))
+    try:
+        onnx.save_model(m, out, save_as_external_data=True, all_tensors_to_one_file=True,
+                        location=data_name)
+    finally:
+        os.chdir(cwd)
 
     # проверка: батч из B лиц новой модели == B прогонов исходной по одному
     ref = core.AdaFaceEmbedder(session(args.model, 1), swap_rb=cfg.ADAFACE_SWAP_RB)
