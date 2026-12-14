@@ -1,25 +1,45 @@
 #semaphors.py
+"""
+Общие лимиты параллелизма приложения.
 
-import os
-import logging
+Значения согласованы с пулом движков (face_config.WORKERS) — раньше здесь и в
+download_image.py были РАЗНЫЕ объекты FACE_SEM, и суммарный параллелизм
+удваивался. Теперь download_image импортирует семафоры отсюда.
+"""
+
 import asyncio
-import concurrent.futures
-import multiprocessing
-import cv2
-import numpy as np
+import logging
+import warnings
 
-# uvloop как основной event loop (для скорости)
-import uvloop
-asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+import face_config as cfg
+from face_math import get_math_pool
 
-# Отключаем внутренние потоки OpenCV
-cv2.setNumThreads(0)
+# uvloop как основной event loop (для скорости), если установлен.
+# На Python 3.12+ надёжнее запускать приложение через uvloop.run(main()).
+try:
+    import uvloop
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+except ImportError:
+    logging.getLogger(__name__).info("uvloop не установлен — используется стандартный asyncio")
 
-# Пул процессов для тяжелых CPU-операций
-MATH_POOL = concurrent.futures.ProcessPoolExecutor(max_workers=2)
+
+def __getattr__(name):
+    # Один общий пул процессов на всё приложение, создаётся при первом обращении
+    if name == "MATH_POOL":
+        return get_math_pool()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # Семафоры параллелизма
 _cpu_analysis_sem = asyncio.Semaphore(4)
-DOWNLOAD_SEM = 45
-FACE_SEM = asyncio.Semaphore(4)
+
+# Одновременных скачиваний. 1 Гбит/с с запасом покрывает ~50 параллельных
+# загрузок; узкое место — CPU-инференс, а не сеть.
+DOWNLOAD_SEM = cfg.env_int("FACE_DOWNLOAD_CONCURRENCY", 45, lo=1)
+
+# x2 от числа воркеров: пока одни фото в инференсе, следующие уже скачаны и ждут —
+# ядра не простаивают. Реальный параллелизм CPU всё равно ограничивает пул.
+FACE_SEM = asyncio.Semaphore(cfg.env_int("FACE_SEM", cfg.WORKERS * 2, lo=1))
 SEARCH_SEM = asyncio.Semaphore(1)

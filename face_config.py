@@ -1,0 +1,127 @@
+#face_config.py
+"""
+Единая конфигурация и определение железа.
+
+Модуль лёгкий (только stdlib), его можно импортировать откуда угодно, в том
+числе из дочерних процессов, без загрузки OpenCV / ONNX Runtime.
+
+Все параметры переопределяются переменными окружения (FACE_*), значения по
+умолчанию подобраны под Intel Core i9-9900K (8 ядер / 16 потоков, AVX2+FMA,
+без AVX-512/VNNI), 64 ГБ RAM, NVMe и канал 1 Гбит/с.
+"""
+
+import os
+
+__all__ = [
+    "LOGICAL_CPUS", "PHYSICAL_CORES", "WORKERS", "INTRA_THREADS", "DET_SIZE",
+    "DET_SIZE_FALLBACK", "DET_THRESH", "NMS_THRESH", "MAX_DIM", "MAX_PIXELS",
+    "MAX_DOWNLOAD_BYTES", "ADAFACE_PATH", "ADAFACE_SWAP_RB", "ADAFACE_MAX_BATCH",
+    "DET_MODEL_PATH", "MODEL_ROOT", "MODEL_PACK", "ORT_PROVIDERS",
+    "JPEG_QUALITY", "MATH_WORKERS", "env_int", "env_bool",
+]
+
+
+def env_int(name: str, default: int, lo: int = None, hi: int = None) -> int:
+    raw = os.environ.get(name)
+    try:
+        value = int(raw) if raw not in (None, "") else int(default)
+    except ValueError:
+        value = int(default)
+    if lo is not None:
+        value = max(lo, value)
+    if hi is not None:
+        value = min(hi, value)
+    return value
+
+
+def env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    try:
+        return float(raw) if raw not in (None, "") else float(default)
+    except ValueError:
+        return float(default)
+
+
+def env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on", "y")
+
+
+def _allowed_cpus() -> list:
+    """CPU, доступные процессу (учитывает taskset / cgroup cpuset в Docker)."""
+    try:
+        return sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return list(range(os.cpu_count() or 1))
+
+
+def _physical_cores(cpus: list) -> int:
+    """Количество физических ядер среди доступных CPU (без Hyper-Threading)."""
+    cores = set()
+    for cpu in cpus:
+        base = f"/sys/devices/system/cpu/cpu{cpu}/topology"
+        try:
+            with open(f"{base}/core_id") as f:
+                core_id = f.read().strip()
+            with open(f"{base}/physical_package_id") as f:
+                package_id = f.read().strip()
+        except OSError:
+            return len(cpus)
+        cores.add((package_id, core_id))
+    return len(cores) or len(cpus)
+
+
+_CPUS = _allowed_cpus()
+LOGICAL_CPUS = len(_CPUS)
+PHYSICAL_CORES = _physical_cores(_CPUS)
+
+# --- Инференс -----------------------------------------------------------------
+# Лучшая пропускная способность на CPU: по одному воркеру на физическое ядро,
+# каждый воркер — 1 поток ONNX Runtime (без синхронизации и spin-wait).
+# Потоки Hyper-Threading остаются под декодирование JPEG, запись кропов,
+# event loop и сеть. Подбирается на конкретной машине через bench.py.
+WORKERS = env_int("FACE_WORKERS", PHYSICAL_CORES, lo=1, hi=256)
+INTRA_THREADS = env_int("FACE_INTRA_THREADS", 1, lo=1, hi=64)
+ORT_PROVIDERS = [p.strip() for p in os.environ.get(
+    "FACE_ORT_PROVIDERS", "CPUExecutionProvider").split(",") if p.strip()]
+
+# Размер входа детектора SCRFD (кратен 32). 320 — быстрый режим для массовой
+# обработки; для эталона поиска есть повтор на DET_SIZE_FALLBACK.
+DET_SIZE = (env_int("FACE_DET_SIZE", 320, lo=128, hi=2048) // 32) * 32
+DET_SIZE_FALLBACK = (env_int("FACE_DET_SIZE_FALLBACK", 640, lo=128, hi=2048) // 32) * 32
+DET_THRESH = env_float("FACE_DET_THRESH", 0.6)
+NMS_THRESH = env_float("FACE_NMS_THRESH", 0.4)
+
+# --- Изображения ------------------------------------------------------------------
+MAX_DIM = env_int("FACE_MAX_DIM", 1280, lo=256)
+MAX_PIXELS = env_int("FACE_MAX_PIXELS", 100_000_000, lo=1_000_000)  # защита от "pixel bomb"
+MAX_DOWNLOAD_BYTES = env_int("FACE_MAX_DOWNLOAD_BYTES", 25 * 1024 * 1024, lo=1024)
+JPEG_QUALITY = env_int("FACE_JPEG_QUALITY", 95, lo=1, hi=100)
+
+# --- Модели -----------------------------------------------------------------------
+_HERE = os.path.dirname(os.path.abspath(__file__))
+MODEL_ROOT = os.path.expanduser(os.environ.get("FACE_MODEL_ROOT", "~/.insightface"))
+MODEL_PACK = os.environ.get("FACE_MODEL_PACK", "buffalo_l")
+DET_MODEL_PATH = os.environ.get(
+    "FACE_DET_MODEL", os.path.join(MODEL_ROOT, "models", MODEL_PACK, "det_10g.onnx"))
+
+
+def _default_adaface_path() -> str:
+    # Сначала текущая директория (как было раньше), затем папка рядом с core.py
+    for candidate in ("adaface.onnx", os.path.join(_HERE, "adaface.onnx")):
+        if os.path.exists(candidate):
+            return os.path.abspath(candidate)
+    return os.path.join(_HERE, "adaface.onnx")
+
+
+ADAFACE_PATH = os.environ.get("FACE_ADAFACE_PATH") or _default_adaface_path()
+# Исходный код подавал в AdaFace RGB. Оригинальный AdaFace обучен на BGR —
+# но если база эмбеддингов уже набрана в RGB, менять нельзя: старые и новые
+# векторы станут несовместимы. Переключать только вместе с переиндексацией.
+ADAFACE_SWAP_RB = env_bool("FACE_ADAFACE_RGB", True)
+ADAFACE_MAX_BATCH = env_int("FACE_ADAFACE_MAX_BATCH", 16, lo=1, hi=256)
+
+# --- Пул для кластеризации ------------------------------------------------------
+MATH_WORKERS = env_int("FACE_MATH_WORKERS", 2, lo=1, hi=64)
