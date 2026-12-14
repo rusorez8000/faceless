@@ -1,0 +1,6 @@
+# Инструменты (tools/adaface_tool.py: quantize, make-dynamic, inspect, pairs) и тесты
+-r requirements.txt
+onnx>=1.15
+pytest>=7
+# Необязательно: тесты с реальными фото используют примеры из пакета insightface,
+# без него эти тесты пропускаются (skipped). Установка: pip install insightface

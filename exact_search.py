@@ -421,6 +421,11 @@ class ExactSearcher:
                 ids, sims = ids[keep], sims[keep]
             order = np.argsort(-sims, kind="stable")
             ids, sims = ids[order], sims[order]
+            # повторно отправленный id (повтор после сбоя) — в выдаче один раз, с лучшим сходством
+            _, first = np.unique(ids, return_index=True)
+            if len(first) < len(ids):
+                keep = np.sort(first)
+                ids, sims = ids[keep], sims[keep]
             k = ks[j]
             if k and len(sims) > k:
                 cut = np.searchsorted(-sims, -(sims[k - 1] - 2 * margin), side="right")
@@ -592,7 +597,7 @@ def main():
     s.add_argument("--store", required=True)
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8765)
-    s.add_argument("--threads", type=int, default=2, help="потоков перебора (не мешать HNSW: 1–3)")
+    s.add_argument("--threads", type=int, default=2, help="процессов перебора; каждый занимает ~1 ядро (не мешать HNSW: 1–3)")
     s.add_argument("--cpus", default="", help="ядра для процесса, напр. 6,7,14,15")
     s.add_argument("--dtype", choices=["int16", "float32"], default="int16")
 

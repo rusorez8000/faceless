@@ -1,12 +1,16 @@
 # faceless — извлечение и сравнение лиц на CPU
 
+> **Развёртывание и интеграция: [docs/DEPLOY.md](docs/DEPLOY.md)** (пошагово, с проверками).
+> Справочник функций: [docs/API.md](docs/API.md). Правила для ИИ-ассистентов: [GEMINI.md](GEMINI.md).
+
 SCRFD (детекция) + AdaFace (эмбеддинги) через ONNX Runtime, asyncio-пул воркеров.
 Настроено под многоядерный x86 без GPU (по умолчанию — Intel Core i9-9900K, 8C/16T, AVX2).
 
 ## Установка
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt          # работа
+pip install -r requirements-dev.txt      # + инструменты и тесты
 ```
 
 Модели: `adaface.onnx` — рядом с `core.py` (или `FACE_ADAFACE_PATH`);

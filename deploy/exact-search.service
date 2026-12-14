@@ -1,0 +1,27 @@
+# systemd-юнит сервиса точного поиска. Установка:
+#   sudo cp deploy/exact-search.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now exact-search
+# Номера ядер в --cpus проверить командой `lscpu -e` (см. docs/DEPLOY.md, шаг 9.3).
+[Unit]
+Description=faceless exact (brute-force) face search
+After=network.target
+
+[Service]
+Type=simple
+User=faceless
+WorkingDirectory=/opt/faceless
+EnvironmentFile=/etc/faceless/faceless.env
+ExecStart=/opt/faceless/venv/bin/python exact_search.py serve --store /data/exact --host 127.0.0.1 --port 8765 --threads 2 --cpus 6,7,14,15
+# Низший приоритет CPU и диска: не мешать основному поиску (HNSW) и загрузке
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch
+Restart=always
+RestartSec=5
+# при остановке сервис сбрасывает буфер новых векторов на диск
+TimeoutStopSec=120
+KillSignal=SIGINT
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -228,7 +228,12 @@ def cmd_quantize(args):
         pre = os.path.join(tmp, "pre.onnx")
         t0 = time.perf_counter()
         # форма входа статична [1,3,112,112] — хватает обычного onnx shape inference
-        quant_pre_process(args.model, pre, skip_symbolic_shape=True)
+        # Внешние веса (*.onnx.data) ORT-предобработка теряет: промежуточная модель во временной
+        # папке ссылается на .data относительным путём (ORT 1.32). Поэтому сначала — временная
+        # однофайловая копия (вес 260 МБ < лимита protobuf 2 ГБ). Исходная модель не меняется.
+        single = os.path.join(tmp, "single.onnx")
+        onnx.save(onnx.load(args.model), single)
+        quant_pre_process(single, pre, skip_symbolic_shape=True)
         m = onnx.load(pre)
         opset = next((o.version for o in m.opset_import if o.domain in ("", "ai.onnx")), 0)
         if opset < 13:   # per-channel DequantizeLinear (axis) требует opset >= 13
@@ -325,6 +330,8 @@ def cmd_quantize(args):
     if ok:
         print(f"Включение: FACE_ADAFACE_PATH={os.path.abspath(args.out)}. Переиндексация "
               f"существующей fp32-базы и перестройка индекса НЕ нужны: смешанный режим проверен выше.")
+    else:
+        sys.exit(2)       # код возврата 2 = вердикт отрицательный, INT8 НЕ включать
 
 
 # ----------------------------------------------------------------------------- make-dynamic

@@ -118,6 +118,17 @@ def test_delete_and_compact_preserve_results(data):
     assert store.count() == len(ids)
 
 
+def test_resent_ids_appear_once(tmp_path):
+    rng = np.random.default_rng(3)
+    v = _unit(rng, 1_000)
+    store = ex.VectorStore(str(tmp_path / "d"))
+    store.append(np.arange(1_000), v)
+    store.flush()
+    store.append([5, 5], v[[5, 5]])                           # повторная отправка после сбоя
+    ids, sims = ex.ExactSearcher(store, mode="thread").search(v[5], threshold=0.9)[0]
+    assert list(ids) == [5]
+
+
 def test_append_validation(tmp_path):
     store = ex.VectorStore(str(tmp_path / "v"))
     with pytest.raises(ValueError):
