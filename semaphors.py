@@ -43,3 +43,5 @@ DOWNLOAD_SEM = cfg.env_int("FACE_DOWNLOAD_CONCURRENCY", 45, lo=1)
 # ядра не простаивают. Реальный параллелизм CPU всё равно ограничивает пул.
 FACE_SEM = asyncio.Semaphore(cfg.env_int("FACE_SEM", cfg.WORKERS * 2, lo=1))
 SEARCH_SEM = asyncio.Semaphore(1)
+# Ограничение одновременных тяжёлых поисковых запросов к PostgreSQL
+DB_SEARCH_SEM = asyncio.Semaphore(cfg.env_int("FACE_DB_SEARCH_CONCURRENCY", 2, lo=1))

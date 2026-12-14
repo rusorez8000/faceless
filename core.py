@@ -79,8 +79,11 @@ FACE_MATCH_THRESHOLD = 0.4
 CROP_SIZE = 224
 EMB_SIZE = 112
 
-# Семафор для оптимального распределения CPU-анализа (сохранён для совместимости)
-_cpu_analysis_sem = asyncio.Semaphore(4)
+# Единый семафор для CPU-анализа (общий с semaphors.py)
+try:
+    from semaphors import _cpu_analysis_sem
+except ImportError:
+    _cpu_analysis_sem = asyncio.Semaphore(4)
 
 
 def __getattr__(name):
@@ -848,6 +851,9 @@ class FaceEnginePool:
         self._engines = queue.SimpleQueue()
         self._executor = None
         self._slots = None
+        self._slot_cond = None
+        self._busy_slots = 0
+        self._priority_waiters = 0
         self._initialized = False
         self._init_lock = asyncio.Lock()
         self._closed = False
@@ -882,6 +888,8 @@ class FaceEnginePool:
                 max_workers=self.pool_size, thread_name_prefix="face-worker",
                 initializer=ensure_ftz_current_thread)
             self._slots = asyncio.Semaphore(self.pool_size)
+            self._slot_cond = asyncio.Condition()
+            self._busy_slots = 0
             self._initialized = True
             logger.info("✅ [EnginePool] Готов: %d воркеров", self.pool_size)
 
@@ -896,49 +904,72 @@ class FaceEnginePool:
         except _Cancelled:
             return None
 
-    async def _run(self, method: str, args: tuple, timeout: float, default, label: str, prefix: str):
+    async def _release_slot_async(self):
+        async with self._slot_cond:
+            self._busy_slots = max(0, self._busy_slots - 1)
+            self._slot_cond.notify_all()
+
+    async def _run(self, method: str, args: tuple, timeout: float, default, label: str, prefix: str,
+                   high_priority: bool = False):
         if not self._initialized:
             await self._lazy_init()
+        if self._slot_cond is None:
+            self._slot_cond = asyncio.Condition()
         loop = asyncio.get_running_loop()
-        await self._slots.acquire()
-        engine = self._engines.get_nowait()
-        cancel = threading.Event()
-        try:
-            cf = self._executor.submit(self._call, engine, method, args, cancel)
-        except BaseException:
-            self._engines.put(engine)
-            self._slots.release()
-            raise
 
-        def _release(_fut):
-            self._engines.put(engine)
+        if high_priority:
+            self._priority_waiters += 1
+        try:
+            async with self._slot_cond:
+                while self._busy_slots >= self.pool_size or (not high_priority and self._priority_waiters > 0):
+                    await self._slot_cond.wait()
+                self._busy_slots += 1
+
+            engine = self._engines.get_nowait()
+            cancel = threading.Event()
             try:
-                loop.call_soon_threadsafe(self._slots.release)
-            except RuntimeError:     # event loop уже закрыт
-                pass
+                cf = self._executor.submit(self._call, engine, method, args, cancel)
+            except BaseException:
+                self._engines.put(engine)
+                await self._release_slot_async()
+                raise
 
-        cf.add_done_callback(_release)
-        try:
-            result = await asyncio.wait_for(asyncio.wrap_future(cf), timeout=timeout)
-            return default if result is None else result
-        except asyncio.TimeoutError:
-            cancel.set()
-            logger.warning("⚠️ [EnginePool Timeout] %s %s превысил(а) %s сек. Пропуск.", label, prefix, timeout)
-            return default
-        except asyncio.CancelledError:
-            cancel.set()
-            raise
-        except Exception as e:  # noqa: BLE001 — один битый файл не должен ронять пайплайн
-            logger.error("❌ [EnginePool Error] Сбой (%s) %s: %s", label, prefix, e, exc_info=True)
-            return default
+            def _release(_fut):
+                self._engines.put(engine)
+                try:
+                    loop.call_soon_threadsafe(lambda: asyncio.create_task(self._release_slot_async()))
+                except RuntimeError:     # event loop уже закрыт
+                    pass
+
+            cf.add_done_callback(_release)
+            try:
+                result = await asyncio.wait_for(asyncio.wrap_future(cf), timeout=timeout)
+                return default if result is None else result
+            except asyncio.TimeoutError:
+                cancel.set()
+                logger.warning("⚠️ [EnginePool Timeout] %s %s превысил(а) %s сек. Пропуск.", label, prefix, timeout)
+                return default
+            except asyncio.CancelledError:
+                cancel.set()
+                raise
+            except Exception as e:  # noqa: BLE001 — один битый файл не должен ронять пайплайн
+                logger.error("❌ [EnginePool Error] Сбой (%s) %s (%s): %s",
+                             label, prefix, type(e).__name__, e, exc_info=True)
+                return default
+        finally:
+            if high_priority:
+                async with self._slot_cond:
+                    self._priority_waiters = max(0, self._priority_waiters - 1)
+                    if self._priority_waiters == 0:
+                        self._slot_cond.notify_all()
 
     async def extract_faces(self, img_bytes: bytes, save_dir: str, prefix: str, timeout: float = 30.0) -> list:
         return await self._run("get_faces_from_bytes", (img_bytes, save_dir, prefix),
-                               timeout, [], "Обработка фото", prefix)
+                               timeout, [], "Обработка фото", prefix, high_priority=False)
 
     async def extract_search_face(self, image_path: str, save_dir: str, prefix: str, timeout: float = 30.0) -> dict:
         return await self._run("extract_search_face", (image_path, save_dir, prefix),
-                               timeout, None, "Поиск эталона", prefix)
+                               timeout, None, "Поиск эталона", prefix, high_priority=True)
 
     async def compare_two_faces(self, image_path_1: str, image_path_2: str, save_dir: str, prefix: str, timeout: float = 30.0) -> dict:
         """Сравнение двух лиц 1-на-1 с возвратом кропов, косинусного сходства и вердикта"""

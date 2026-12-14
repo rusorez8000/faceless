@@ -18,7 +18,10 @@ __all__ = [
     "MAX_DOWNLOAD_BYTES", "ADAFACE_PATH", "ADAFACE_SWAP_RB", "ADAFACE_MAX_BATCH",
     "MAX_FACES_PER_IMAGE", "RETURN_FEATURE_NORM",
     "DET_MODEL_PATH", "MODEL_ROOT", "MODEL_PACK", "ORT_PROVIDERS",
-    "JPEG_QUALITY", "MATH_WORKERS", "env_int", "env_bool",
+    "JPEG_QUALITY", "MATH_WORKERS", "HNSW_EF_SEARCH",
+    "EXACT_PG_FALLBACK", "EXACT_PG_TIMEOUT",
+    "DB_POOL_MIN", "DB_POOL_MAX", "DB_SEARCH_POOL_MIN", "DB_SEARCH_POOL_MAX",
+    "DB_COMMAND_TIMEOUT", "env_int", "env_bool",
 ]
 
 
@@ -83,7 +86,10 @@ PHYSICAL_CORES = _physical_cores(_CPUS)
 # каждый воркер — 1 поток ONNX Runtime (без синхронизации и spin-wait).
 # Потоки Hyper-Threading остаются под декодирование JPEG, запись кропов,
 # event loop и сеть. Подбирается на конкретной машине через bench.py.
-WORKERS = env_int("FACE_WORKERS", PHYSICAL_CORES, lo=1, hi=256)
+# На машинах с >=6 физ. ядрами оставляем 2 ядра под PostgreSQL (HNSW) и exact_search.
+# Переменная FACE_WORKERS всегда имеет приоритет.
+_DEFAULT_WORKERS = max(1, PHYSICAL_CORES - 2) if PHYSICAL_CORES >= 6 else PHYSICAL_CORES
+WORKERS = env_int("FACE_WORKERS", _DEFAULT_WORKERS, lo=1, hi=256)
 INTRA_THREADS = env_int("FACE_INTRA_THREADS", 1, lo=1, hi=64)
 ORT_PROVIDERS = [p.strip() for p in os.environ.get(
     "FACE_ORT_PROVIDERS", "CPUExecutionProvider").split(",") if p.strip()]
@@ -132,3 +138,13 @@ RETURN_FEATURE_NORM = env_bool("FACE_RETURN_FEATURE_NORM", False)
 
 # --- Пул для кластеризации ------------------------------------------------------
 MATH_WORKERS = env_int("FACE_MATH_WORKERS", 2, lo=1, hi=64)
+
+# --- PostgreSQL / pgvector и точный поиск ---------------------------------------
+HNSW_EF_SEARCH = env_int("FACE_HNSW_EF_SEARCH", 250, lo=40, hi=1000)
+EXACT_PG_FALLBACK = env_bool("FACE_EXACT_PG_FALLBACK", True)
+EXACT_PG_TIMEOUT = env_int("FACE_EXACT_PG_TIMEOUT", 180, lo=10, hi=1800)
+DB_POOL_MIN = env_int("FACE_DB_POOL_MIN", 8, lo=1, hi=128)
+DB_POOL_MAX = env_int("FACE_DB_POOL_MAX", 36, lo=2, hi=256)
+DB_SEARCH_POOL_MIN = env_int("FACE_DB_SEARCH_POOL_MIN", 2, lo=1, hi=32)
+DB_SEARCH_POOL_MAX = env_int("FACE_DB_SEARCH_POOL_MAX", 6, lo=1, hi=64)
+DB_COMMAND_TIMEOUT = env_int("FACE_DB_COMMAND_TIMEOUT", 60, lo=5, hi=1800)
