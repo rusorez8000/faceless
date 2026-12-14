@@ -21,7 +21,8 @@ __all__ = [
     "JPEG_QUALITY", "MATH_WORKERS", "HNSW_EF_SEARCH",
     "EXACT_PG_FALLBACK", "EXACT_PG_TIMEOUT",
     "DB_POOL_MIN", "DB_POOL_MAX", "DB_SEARCH_POOL_MIN", "DB_SEARCH_POOL_MAX",
-    "DB_COMMAND_TIMEOUT", "env_int", "env_bool",
+    "DB_COMMAND_TIMEOUT", "PG_PARTITION_ROWS", "PG_FANOUT", "PG_FANOUT_CONCURRENCY",
+    "PG_LEGACY_PROCESSED_CHECK", "env_int", "env_bool",
 ]
 
 
@@ -151,3 +152,18 @@ DB_POOL_MAX = env_int("FACE_DB_POOL_MAX", 36, lo=2, hi=256)
 DB_SEARCH_POOL_MIN = env_int("FACE_DB_SEARCH_POOL_MIN", 2, lo=1, hi=32)
 DB_SEARCH_POOL_MAX = env_int("FACE_DB_SEARCH_POOL_MAX", 6, lo=1, hi=64)
 DB_COMMAND_TIMEOUT = env_int("FACE_DB_COMMAND_TIMEOUT", 60, lo=5, hi=1800)
+
+# --- Партиционирование таблицы лиц ------------------------------------------------
+# Размер партиции (строк) для НОВОЙ таблицы, создаваемой pg_store (RANGE по id). 0 — без партиций.
+# Индекс HNSW одной партиции ~2.6 КБ на строку (замер, m=16): партиция должна помещаться в
+# maintenance_work_mem при построении (5 млн строк ~ 13 ГБ).
+PG_PARTITION_ROWS = env_int("FACE_PG_PARTITION_ROWS", 0, lo=0)
+# Поиск по партиционированной таблице: параллельно по партициям (1) или одним запросом к общей (0).
+# Замер (8 партиций): параллельно в 3-5 раз быстрее при той же полноте — PostgreSQL обходит
+# партиции последовательно.
+PG_FANOUT = env_bool("FACE_PG_FANOUT", True)
+PG_FANOUT_CONCURRENCY = env_int("FACE_PG_FANOUT_CONCURRENCY", DB_SEARCH_POOL_MAX, lo=1, hi=256)
+# Проверять «обработано ли фото» ещё и по самой таблице лиц (для данных, записанных до появления
+# таблицы <table>_items). После заполнения _items (docs/DEPLOY.md, 7А.5) можно выключить: на
+# партиционированной таблице это проверка индекса в каждой партиции.
+PG_LEGACY_PROCESSED_CHECK = env_bool("FACE_PG_LEGACY_PROCESSED_CHECK", True)

@@ -14,6 +14,10 @@
   запись в очередь — в той же транзакции, что и вставка лица; фоновая задача
   досылает, пока не получится (недоступность сервиса не теряет векторы);
 * двухфазный поиск: результаты HNSW сразу, точный перебор — по готовности;
+* партиционированные таблицы (у каждой партиции свой HNSW): поиск параллельно по
+  партициям с объединением в приложении (PostgreSQL сам обходит их последовательно —
+  замер: в 3–5 раз медленнее при той же полноте); партиции без готового HNSW пропускаются
+  и указываются в ответе; для таблиц, созданных pg_store, партиции создаются заранее;
 * `InMemoryVectorStore` — заглушка с тем же async API для бенчмарков без PostgreSQL.
 """
 
@@ -21,6 +25,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 import time
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -127,6 +132,7 @@ class VectorStore:
         table_name: str = "face_vectors",
         exact_url: Optional[str] = None,
         exact_enabled: Optional[bool] = None,
+        partition_rows: Optional[int] = None,
     ):
         self._dsn = dsn or os.getenv("PG_DSN")
         self._user = user or os.getenv("DB_USER", "postgres")
@@ -152,6 +158,17 @@ class VectorStore:
         self._exact_session = None
         self._exact_sync_task = None
         self._bg_tasks = set()
+        # партиционирование
+        self._partition_rows = int(cfg.PG_PARTITION_ROWS if partition_rows is None else partition_rows)
+        self._fanout = cfg.PG_FANOUT
+        self._fanout_concurrency = cfg.PG_FANOUT_CONCURRENCY
+        self._legacy_check = cfg.PG_LEGACY_PROCESSED_CHECK
+        self._partitioned = False
+        self._managed_partitions = False
+        self._leaves = None
+        self._leaves_at = 0.0
+        self._skip_warned_at = 0.0
+        self._partition_task = None
 
     def _connect_kwargs(self) -> dict:
         if self._dsn:
@@ -267,27 +284,123 @@ class VectorStore:
 
         if ensure_schema:
             await self._ensure_schema()
+        await self._detect_partitioning()
+        if self._managed_partitions:
+            await self.ensure_partitions()
+            self._partition_task = asyncio.create_task(self._partition_loop())
         if ensure_hnsw:
             await self._ensure_hnsw()
         if exact_sync and self._exact_enabled:
             self.start_exact_sync()
 
+    # --- Партиции --------------------------------------------------------------
+
+    async def _detect_partitioning(self):
+        async with self.pool.acquire() as conn:
+            kind = await conn.fetchval("SELECT relkind FROM pg_class WHERE oid = to_regclass($1)", self.table)
+            if isinstance(kind, bytes):
+                kind = kind.decode()
+            self._partitioned = kind == "p"
+            self._managed_partitions = False
+            if self._partitioned and self._partition_rows > 0:
+                names = [r["relname"] for r in await conn.fetch(
+                    "SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid "
+                    "WHERE i.inhparent = $1::regclass", self.table)]
+                pattern = re.compile(rf"^{re.escape(self.table)}_p\d{{5}}$")
+                # управляем только «своей» схемой (RANGE по id, имена <table>_pNNNNN)
+                self._managed_partitions = all(pattern.match(n) for n in names)
+                if not self._managed_partitions:
+                    logger.warning("⚠️ [VectorStore] %s разбита на партиции не pg_store — новые партиции "
+                                   "создавайте сами (иначе вставка упадёт за границей последней).", self.table)
+
+    async def ensure_partitions(self, spare: int = 2) -> int:
+        """Создаёт партиции заранее: текущую и ещё `spare` следующих (RANGE по id, по
+        partition_rows строк). Новые партиции получают HNSW-индекс от родительской таблицы
+        (пустые — мгновенно). Возвращает число созданных."""
+        r = self._partition_rows
+        if not (self._partitioned and self._managed_partitions and r > 0):
+            return 0
+        t = self.table
+        created = 0
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock($1);", advisory_lock_key(f"partitions:{t}"))
+                last = await conn.fetchval(
+                    "SELECT COALESCE(pg_sequence_last_value(pg_get_serial_sequence($1, 'id')), 0);", t)
+                existing = {row["relname"] for row in await conn.fetch(
+                    "SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid "
+                    "WHERE i.inhparent = $1::regclass", t)}
+                k_cur = max(0, (int(last) - 1) // r) if last else 0
+                for k in range(0, k_cur + spare + 1):
+                    name = f"{t}_p{k:05d}"
+                    if name in existing:
+                        continue
+                    await conn.execute(f"CREATE TABLE {name} PARTITION OF {t} "
+                                       f"FOR VALUES FROM ({k * r + 1}) TO ({(k + 1) * r + 1});")
+                    await conn.execute(f"ALTER TABLE {name} ALTER COLUMN embedding SET STORAGE PLAIN;")
+                    created += 1
+        if created:
+            self._leaves = None
+            logger.info("✅ [VectorStore] Создано партиций: %d (%s, по %d строк)", created, t, r)
+        return created
+
+    async def _partition_loop(self, interval: float = 300.0):
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                await self.ensure_partitions()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                logger.warning("⚠️ [VectorStore] ensure_partitions: %s: %s", type(e).__name__, e)
+
+    async def leaf_partitions(self, max_age: float = 60.0) -> List[Dict[str, Any]]:
+        """Конечные партиции таблицы: name, rows (оценка), has_hnsw (валидный HNSW-индекс)."""
+        if self._leaves is not None and time.monotonic() - self._leaves_at < max_age:
+            return self._leaves
+        rows = await self._get_search_pool().fetch(
+            """
+            SELECT c.oid::regclass::text AS name, c.reltuples::bigint AS rows,
+                   EXISTS (SELECT 1 FROM pg_index x
+                           JOIN pg_class ic ON ic.oid = x.indexrelid
+                           JOIN pg_am am ON am.oid = ic.relam
+                           WHERE x.indrelid = c.oid AND am.amname = 'hnsw'
+                             AND x.indisvalid AND x.indisready) AS has_hnsw
+            FROM pg_partition_tree($1::regclass) t
+            JOIN pg_class c ON c.oid = t.relid
+            WHERE t.isleaf
+            ORDER BY 1;
+            """,
+            self.table,
+        )
+        self._leaves = [dict(r) for r in rows]
+        self._leaves_at = time.monotonic()
+        return self._leaves
+
     async def _ensure_schema(self):
         t = self.table
         async with self.pool.acquire() as conn:
             existed = await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", t)
+            partitioned_new = not existed and self._partition_rows > 0
             await conn.execute(f"""
                 CREATE TABLE IF NOT EXISTS {t} (
-                    id BIGSERIAL PRIMARY KEY,
+                    id BIGSERIAL NOT NULL,
                     item_key TEXT NOT NULL,
                     group_key TEXT,
                     crop_path TEXT,
                     quality_score REAL DEFAULT 0.0,
                     embedding vector(512) NOT NULL,
-                    created_at TIMESTAMPTZ DEFAULT NOW()
-                );
+                    created_at TIMESTAMPTZ DEFAULT NOW(),
+                    PRIMARY KEY (id)
+                ){" PARTITION BY RANGE (id)" if partitioned_new else ""};
             """)
-            if not existed:
+            if partitioned_new:
+                # HNSW на родительской таблице: каждая партиция получает СВОЙ индекс (пустая —
+                # мгновенно), строится и живёт в памяти отдельно от остальных.
+                await conn.execute(
+                    f"CREATE INDEX IF NOT EXISTS idx_{t}_hnsw ON {t} "
+                    f"USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);")
+            elif not existed:
                 # Вектор 512 x float32 = 2 КБ: по умолчанию PostgreSQL выносит его в TOAST, и
                 # каждое чтение вектора — лишнее обращение. PLAIN хранит его в строке:
                 # перебор в 3.6 раза быстрее, таблица на 5% меньше (замер, pgvector 0.6).
@@ -319,6 +432,10 @@ class VectorStore:
 
     async def _ensure_hnsw(self):
         t = self.table
+        if self._partitioned:
+            logger.info("ℹ️ [VectorStore] %s разбита на партиции: HNSW по партициям строится "
+                        "tools/pg_partitions.py build-indexes (по одной, в рамках памяти).", t)
+            return
         async with self.pool.acquire() as conn:
             has = await conn.fetchval(
                 "SELECT 1 FROM pg_indexes WHERE tablename = $1 AND indexdef ILIKE '%USING hnsw%'", t)
@@ -336,6 +453,10 @@ class VectorStore:
             )
 
     async def close(self):
+        if self._partition_task is not None:
+            self._partition_task.cancel()
+            await asyncio.gather(self._partition_task, return_exceptions=True)
+            self._partition_task = None
         if self._exact_sync_task is not None:
             self._exact_sync_task.cancel()
             await asyncio.gather(self._exact_sync_task, return_exceptions=True)
@@ -447,13 +568,15 @@ class VectorStore:
         if not item_keys:
             return []
         unique_keys = list(dict.fromkeys(item_keys))
+        legacy = (f"AND NOT EXISTS (SELECT 1 FROM {self.table} f WHERE f.item_key = u.k)"
+                  if self._legacy_check else "")
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
                 f"""
                 SELECT u.k
                 FROM unnest($1::text[]) AS u(k)
                 WHERE NOT EXISTS (SELECT 1 FROM {self.items_table} i WHERE i.item_key = u.k)
-                  AND NOT EXISTS (SELECT 1 FROM {self.table} f WHERE f.item_key = u.k);
+                  {legacy};
                 """,
                 unique_keys,
             )
@@ -486,6 +609,17 @@ class VectorStore:
         """
         if not faces_data:
             return []
+        try:
+            return await self._upsert_once(item_key, faces_data, group_key, match_threshold)
+        except Exception as e:
+            # id вышел за границу последней партиции: создать партиции и повторить один раз
+            if self._managed_partitions and "no partition of relation" in str(e):
+                logger.warning("⚠️ [VectorStore] Нет партиции для новой строки — создаю заранее и повторяю")
+                await self.ensure_partitions()
+                return await self._upsert_once(item_key, faces_data, group_key, match_threshold)
+            raise
+
+    async def _upsert_once(self, item_key, faces_data, group_key, match_threshold) -> List[int]:
         lock_key = advisory_lock_key(item_key)
         files_to_delete: List[str] = []
         new_faces = [(np.asarray(f["embedding"], dtype=np.float32).reshape(-1),
@@ -582,15 +716,7 @@ class VectorStore:
 
     # --- Поиск (HNSW, Exact Service, PostgreSQL Exact SeqScan, Parallel) -----
 
-    async def search_hnsw(
-        self,
-        embedding: Sequence[float],
-        limit: int = 200,
-        max_distance: float = 0.59,
-    ) -> List[Dict[str, Any]]:
-        """Быстрый поиск по HNSW-индексу на выделенном search_pool с SET LOCAL.
-
-        ef_search поднимается до limit: HNSW в pgvector возвращает не больше ef_search строк."""
+    async def _hnsw_query(self, relation: str, q: np.ndarray, limit: int, max_distance: float):
         ef_search = max(int(self._hnsw_ef_search), int(limit))
         async with self._get_search_pool().acquire() as conn:
             async with conn.transaction():
@@ -600,14 +726,61 @@ class VectorStore:
                     f"""
                     SELECT id, item_key, group_key, crop_path, quality_score, created_at,
                            1 - (embedding <=> $1) AS similarity
-                    FROM {self.table}
+                    FROM {relation}
                     WHERE embedding <=> $1 < $2
                     ORDER BY embedding <=> $1 ASC
                     LIMIT $3;
                     """,
-                    np.asarray(embedding, dtype=np.float32), float(max_distance), int(limit),
+                    q, float(max_distance), int(limit),
                 )
         return [dict(r) for r in rows]
+
+    async def _search_hnsw_info(self, embedding, limit: int = 200, max_distance: float = 0.59):
+        q = np.asarray(embedding, dtype=np.float32)
+        if not (self._partitioned and self._fanout):
+            return await self._hnsw_query(self.table, q, limit, max_distance), {"partitions": 1, "skipped": []}
+
+        for attempt in (1, 2):
+            leaves = await self.leaf_partitions()
+            # партиция без индекса, но с данными — пропуск (иначе PostgreSQL прочитает её целиком);
+            # rows <= 0 — пустая или ещё не проанализированная: запрос к ней дешёвый
+            indexed = [x["name"] for x in leaves if x["has_hnsw"] or x["rows"] <= 0]
+            skipped = [x["name"] for x in leaves if not x["has_hnsw"] and x["rows"] > 0]
+            sem = asyncio.Semaphore(self._fanout_concurrency)
+
+            async def one(name):
+                async with sem:
+                    return await self._hnsw_query(name, q, limit, max_distance)
+            try:
+                parts = await asyncio.gather(*(one(n) for n in indexed))
+                break
+            except Exception as e:
+                # партицию удалили/переименовали после кэширования списка — обновить и повторить
+                if attempt == 1 and asyncpg is not None and isinstance(e, asyncpg.UndefinedTableError):
+                    self._leaves = None
+                    continue
+                raise
+        if skipped and time.monotonic() - self._skip_warned_at > 600:
+            self._skip_warned_at = time.monotonic()
+            logger.warning("⚠️ [VectorStore] HNSW-поиск пропускает партиции без готового индекса: %s "
+                           "(их покрывает точный поиск; индексы: tools/pg_partitions.py build-indexes)",
+                           ", ".join(skipped))
+        rows = [r for part in parts for r in part]
+        rows.sort(key=lambda r: float(r["similarity"]), reverse=True)
+        return rows[:limit], {"partitions": len(indexed), "skipped": skipped}
+
+    async def search_hnsw(
+        self,
+        embedding: Sequence[float],
+        limit: int = 200,
+        max_distance: float = 0.59,
+    ) -> List[Dict[str, Any]]:
+        """Быстрый поиск по HNSW-индексу на выделенном search_pool с SET LOCAL.
+
+        ef_search поднимается до limit: HNSW в pgvector возвращает не больше ef_search строк.
+        На партиционированной таблице — параллельно по партициям (FACE_PG_FANOUT=1)."""
+        rows, _ = await self._search_hnsw_info(embedding, limit=limit, max_distance=max_distance)
+        return rows
 
     async def search_exact_pg(
         self,
@@ -760,8 +933,10 @@ class VectorStore:
         exact_task = self._keep(asyncio.create_task(exact_coro)) if exact_coro else None
 
         hnsw_error = None
+        hnsw_info = {"partitions": 0, "skipped": []}
         try:
-            hnsw_rows = list(await self.search_hnsw(embedding, limit=limit))
+            hnsw_rows, hnsw_info = await self._search_hnsw_info(embedding, limit=limit)
+            hnsw_rows = list(hnsw_rows)
         except asyncio.CancelledError:
             if exact_task:
                 exact_task.cancel()
@@ -773,13 +948,19 @@ class VectorStore:
 
         async def finish():
             if exact_task is None:
-                return _merge_search(hnsw_rows, hnsw_error, [], "none", "FACE_EXACT_ENABLED=0", limit)
-            rows, backend, err = await exact_task
-            return _merge_search(hnsw_rows, hnsw_error, rows, backend, err, limit)
+                res = _merge_search(hnsw_rows, hnsw_error, [], "none", "FACE_EXACT_ENABLED=0", limit)
+            else:
+                rows, backend, err = await exact_task
+                res = _merge_search(hnsw_rows, hnsw_error, rows, backend, err, limit)
+            res["hnsw_partitions"] = hnsw_info["partitions"]
+            res["hnsw_partitions_skipped"] = hnsw_info["skipped"]
+            return res
 
         if wait_exact:
             return await finish()
         partial = _merge_search(hnsw_rows, hnsw_error, [], "pending", None, limit)
+        partial["hnsw_partitions"] = hnsw_info["partitions"]
+        partial["hnsw_partitions_skipped"] = hnsw_info["skipped"]
         partial["exact_pending"] = exact_task is not None
         partial["exact_task"] = self._keep(asyncio.create_task(finish()))
         return partial
@@ -796,29 +977,13 @@ class VectorStore:
         """Находит все записи с общим group_key и кластеризует соседние эмбеддинги в MATH_POOL."""
         target_distance = 1.0 - float(target_threshold)
         target = np.asarray(target_embedding, dtype=np.float32)
-        ef_search = max(int(self._hnsw_ef_search), 400, int(max_groups))
+        # ближайшие max_groups лиц цели (на партиционированной таблице — параллельно по партициям)
+        target_rows, _ = await self._search_hnsw_info(target, limit=int(max_groups),
+                                                      max_distance=target_distance + 1e-6)
+        group_keys = list(dict.fromkeys(r["group_key"] for r in target_rows if r["group_key"]))
+        if not group_keys:
+            return []
         async with self._get_search_pool().acquire() as conn:
-            async with conn.transaction():
-                await conn.execute(f"SET LOCAL hnsw.ef_search = {ef_search};")
-                await conn.execute("SET LOCAL enable_seqscan = off;")
-                target_rows = await conn.fetch(
-                    f"""
-                    SELECT DISTINCT group_key
-                    FROM (
-                        SELECT group_key, embedding <=> $1 AS dist
-                        FROM {self.table}
-                        WHERE group_key IS NOT NULL
-                        ORDER BY embedding <=> $1 ASC
-                        LIMIT $3
-                    ) sub
-                    WHERE dist <= $2;
-                    """,
-                    target, target_distance, int(max_groups),
-                )
-            group_keys = [r["group_key"] for r in target_rows if r["group_key"]]
-            if not group_keys:
-                return []
-
             neighbor_rows = await conn.fetch(
                 f"""
                 SELECT id, item_key, group_key, crop_path, quality_score, embedding

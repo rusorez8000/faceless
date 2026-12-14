@@ -187,7 +187,17 @@ await store.close()
 * `await store.cleanup_near_duplicates(days=1, threshold=0.35) -> int` — порциями, под теми же блокировками, что и запись.
 * `await store.exact_sync_once() -> int`, `store.start_exact_sync()`, `await store.exact_outbox_size() -> int` —
   очередь синхронизации с точным поиском.
+* Партиции: `VectorStore(..., partition_rows=None)` (по умолчанию `FACE_PG_PARTITION_ROWS`; для
+  НОВОЙ таблицы — RANGE по id), `await store.ensure_partitions(spare=2) -> int` (создать заранее;
+  вызывается сам при старте и каждые 5 минут), `await store.leaf_partitions() -> list[dict]`
+  (`name`, `rows`, `has_hnsw`). `search_parallel` добавляет `hnsw_partitions` (сколько опрошено) и
+  `hnsw_partitions_skipped` (партиции без готового индекса).
 * `InMemoryVectorStore()` — тот же API в памяти (бенчмарки и тесты без PostgreSQL).
+
+## tools/pg_partitions.py
+`status` — партиции и индексы; `build-indexes --memory 16GB --workers 6` — построить недостающие
+HNSW по одной партиции (продолжает с места остановки; код 0 — всё готово, 2 — нет);
+`create-next --rows N` — создать следующие партиции (только схема pg_store).
 
 ## worker_pipeline.py
 
@@ -211,6 +221,10 @@ await store.close()
 | `FACE_EXACT_PG_FALLBACK` | 0 | Перебор в PostgreSQL при недоступном сервисе | Только на базах до ~1 млн строк |
 | `FACE_HNSW_EF_SEARCH` | 250 | Полнота/скорость HNSW (поднимается до `limit` автоматически) | Да |
 | `PG_DSN` | — | Строка подключения к PostgreSQL | Да |
+| `FACE_PG_PARTITION_ROWS` | 0 | Строк в партиции для НОВОЙ таблицы (рекомендуется 5000000) | Только до создания таблицы |
+| `FACE_PG_FANOUT` | 1 | Поиск по партициям параллельно (1) или одним запросом (0) | Да (1 быстрее в 2–3.5 раза) |
+| `FACE_PG_FANOUT_CONCURRENCY` | = `FACE_DB_SEARCH_POOL_MAX` | Параллельных запросов к партициям | Да |
+| `FACE_PG_LEGACY_PROCESSED_CHECK` | 1 | Проверять «обработано» и по таблице лиц | 0 после заполнения `_items` (7А.5) |
 | `FACE_DB_POOL_MIN` / `FACE_DB_POOL_MAX` | 8 / 36 | Пул соединений записи | Да (учитывать `max_connections` сервера) |
 | `FACE_DB_SEARCH_POOL_MIN` / `FACE_DB_SEARCH_POOL_MAX` | 2 / 6 | Пул соединений поиска | Да |
 | `FACE_MAX_FACES_PER_IMAGE` | 0 (без лимита) | Лимит лиц на фото | Да |

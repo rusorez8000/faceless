@@ -215,3 +215,77 @@ def test_search_parallel_two_phase(tmp_path):
             await _drop(st)
             await server.close()
     asyncio.run(main())
+
+
+# ============================================================================ партиции
+def test_partitioned_table_auto_partitions_and_fanout_search():
+    rng = np.random.default_rng(10)
+
+    async def main():
+        table = _table()
+        st = pg_store.VectorStore(dsn=DSN, table_name=table, exact_enabled=False, partition_rows=50)
+        await st.connect(ensure_schema=True, exact_sync=False)
+        try:
+            assert st._partitioned and st._managed_partitions
+            assert len(await st.leaf_partitions(max_age=0)) == 3          # текущая + 2 запасные
+            vecs = _unit(rng, 400)
+            ids = []
+            for p in range(100):                                          # 400 строк >> 150 мест
+                ids += await st.upsert_faces_batch(
+                    f"photo{p}", [{"embedding": vecs[4 * p + i], "quality": 1.0} for i in range(4)])
+            assert len(ids) == 400
+            assert await st.pool.fetchval(f"SELECT count(*) FROM {table}") == 400
+            leaves = await st.leaf_partitions(max_age=0)
+            assert len(leaves) >= 8 and all(x["has_hnsw"] for x in leaves)
+            res = await st.search_parallel(vecs[311], limit=5, wait_exact=True)
+            assert res["results"][0]["id"] == ids[311] and res["results"][0]["similarity"] > 0.999
+            assert res["hnsw_partitions"] == len(leaves) and res["hnsw_partitions_skipped"] == []
+        finally:
+            await _drop(st)
+    asyncio.run(main())
+
+
+def test_unindexed_partition_skipped_then_built_by_tool():
+    import subprocess
+    rng = np.random.default_rng(11)
+
+    async def main():
+        table = _table()
+        conn = await asyncpg.connect(DSN)
+        from pgvector.asyncpg import register_vector
+        await register_vector(conn)
+        await conn.execute(f"""CREATE TABLE {table} (id BIGSERIAL NOT NULL, item_key TEXT NOT NULL, group_key TEXT,
+            crop_path TEXT, quality_score REAL DEFAULT 0, embedding vector(512) NOT NULL,
+            created_at TIMESTAMPTZ DEFAULT NOW(), PRIMARY KEY (id)) PARTITION BY RANGE (id)""")
+        await conn.execute(f"CREATE TABLE {table}_a PARTITION OF {table} FOR VALUES FROM (1) TO (101)")
+        await conn.execute(f"CREATE TABLE {table}_b PARTITION OF {table} FOR VALUES FROM (101) TO (201)")
+        vecs = _unit(rng, 200)
+        await conn.executemany(f"INSERT INTO {table} (item_key, embedding) VALUES ($1, $2)",
+                               [(f"k{i}", v) for i, v in enumerate(vecs)])
+        await conn.execute(f"CREATE INDEX ON {table}_a USING hnsw (embedding vector_cosine_ops)")
+        await conn.execute(f"ANALYZE {table}")
+        await conn.close()
+        st = pg_store.VectorStore(dsn=DSN, table_name=table, exact_enabled=False, partition_rows=0)
+        await st.connect(exact_sync=False)
+        try:
+            res = await st.search_parallel(vecs[150], limit=3)            # строка из партиции _b
+            assert res["hnsw_partitions_skipped"] == [f"{table}_b"]
+            assert all(r["id"] != 151 for r in res["results"])
+            tool = [sys.executable, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                                 "tools", "pg_partitions.py")]
+            out = subprocess.run(tool + ["build-indexes", "--dsn", DSN, "--table", table, "--memory", "256MB",
+                                         "--workers", "0"], capture_output=True, text=True)
+            assert out.returncode == 0, out.stdout + out.stderr
+            assert "ГОТОВО" in out.stdout
+            status = subprocess.run(tool + ["status", "--dsn", DSN, "--table", table], capture_output=True, text=True)
+            assert status.returncode == 0 and "партиций без индекса: 0" in status.stdout, status.stdout
+            st._leaves = None
+            res = await st.search_parallel(vecs[150], limit=3)
+            assert res["hnsw_partitions_skipped"] == [] and res["results"][0]["id"] == 151
+            # родительский индекс валиден: новые партиции получат индекс автоматически
+            valid = await st.pool.fetchval("SELECT x.indisvalid FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid "
+                                           "WHERE c.relname = $1", f"idx_{table}_hnsw")
+            assert valid is True
+        finally:
+            await _drop(st)
+    asyncio.run(main())
