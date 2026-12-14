@@ -141,7 +141,10 @@ MATH_WORKERS = env_int("FACE_MATH_WORKERS", 2, lo=1, hi=64)
 
 # --- PostgreSQL / pgvector и точный поиск ---------------------------------------
 HNSW_EF_SEARCH = env_int("FACE_HNSW_EF_SEARCH", 250, lo=40, hi=1000)
-EXACT_PG_FALLBACK = env_bool("FACE_EXACT_PG_FALLBACK", True)
+# Перебор в PostgreSQL как запасной вариант, если exact_search.py недоступен. По умолчанию
+# ВЫКЛЮЧЕН: читает всю таблицу (на 100 млн строк — минуты на запрос) и вытесняет индекс HNSW
+# из памяти, замедляя весь поиск. Включать только на небольших базах (до ~1 млн строк).
+EXACT_PG_FALLBACK = env_bool("FACE_EXACT_PG_FALLBACK", False)
 EXACT_PG_TIMEOUT = env_int("FACE_EXACT_PG_TIMEOUT", 180, lo=10, hi=1800)
 DB_POOL_MIN = env_int("FACE_DB_POOL_MIN", 8, lo=1, hi=128)
 DB_POOL_MAX = env_int("FACE_DB_POOL_MAX", 36, lo=2, hi=256)

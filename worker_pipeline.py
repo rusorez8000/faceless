@@ -18,10 +18,11 @@
 
 import asyncio
 import dataclasses
+import hashlib
 import logging
 import os
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Sequence
+from typing import Any, Dict, List, Optional, Protocol, Sequence
 
 import cv2
 import numpy as np
@@ -38,6 +39,7 @@ __all__ = [
     "HttpFetcher",
     "SyntheticFetcher",
     "IngestPipeline",
+    "crop_prefix",
     "run_concurrent_search_probe",
 ]
 
@@ -58,6 +60,7 @@ class PipelineMetrics:
     faces_extracted: int = 0
     faces_saved: int = 0
     errors: int = 0
+    retry_later: int = 0          # таймаут/сбой инференса: фото не отмечено, будет повторено
     download_sec_sum: float = 0.0
     infer_sec_sum: float = 0.0
     db_sec_sum: float = 0.0
@@ -79,6 +82,7 @@ class PipelineMetrics:
             "faces_extracted": self.faces_extracted,
             "faces_saved": self.faces_saved,
             "errors": self.errors,
+            "retry_later": self.retry_later,
             "images_per_sec": round(self.processed / el, 2),
             "faces_per_sec": round(self.faces_extracted / el, 2),
             "avg_download_ms": round(1000.0 * self.download_sec_sum / max(1, self.downloaded), 2),
@@ -173,8 +177,22 @@ class SyntheticFetcher:
         return self._payload
 
 
+def crop_prefix(item_key: str) -> str:
+    """Уникальный и стабильный префикс имени кропа для фото.
+
+    Раньше префикс был номером фото в текущем запуске ("w_0", "w_1", ...): фото из разных
+    запусков получали одинаковые имена и перезаписывали кропы друг друга (в БД оставались
+    ссылки на лица других людей)."""
+    return "i" + hashlib.sha1(item_key.encode("utf-8")).hexdigest()[:24]
+
+
 class IngestPipeline:
-    """Абстрактный конкурентный пайплайн: предфильтр -> загрузка -> FACE_SEM + EnginePool -> БД."""
+    """Конкурентный потоковый пайплайн: предфильтр -> загрузка -> FACE_SEM + EnginePool -> БД.
+
+    Фото обрабатываются непрерывным потоком (без барьеров между пачками): медленное
+    скачивание одного фото не задерживает остальные. batch_size — размер порции для
+    предфильтра уже обработанных item_key (одним запросом к БД).
+    """
 
     def __init__(
         self,
@@ -187,6 +205,7 @@ class IngestPipeline:
         batch_size: int = 64,
         infer_timeout: float = 30.0,
         skip_existing: bool = True,
+        concurrency: Optional[int] = None,
     ):
         self.store = store
         self.fetcher = fetcher
@@ -196,35 +215,47 @@ class IngestPipeline:
         self.batch_size = max(1, int(batch_size))
         self.infer_timeout = float(infer_timeout)
         self.skip_existing = bool(skip_existing)
+        # одновременно «в работе» фото: скачивания + очередь к инференсу
+        self.concurrency = int(concurrency or (DOWNLOAD_SEM + 2 * getattr(self.pool, "pool_size", 8)))
         os.makedirs(self.save_dir, exist_ok=True)
 
-    async def _process_one(self, item: PhotoItem, idx: int, metrics: PipelineMetrics):
+    async def _extract(self, img_bytes: bytes, prefix: str):
+        checked = getattr(self.pool, "extract_faces_checked", None)
+        if checked is not None:
+            return await checked(img_bytes, self.save_dir, prefix, timeout=self.infer_timeout)
+        return await self.pool.extract_faces(img_bytes, self.save_dir, prefix, timeout=self.infer_timeout)
+
+    async def _process_one(self, item: PhotoItem, metrics: PipelineMetrics):
         try:
             t0 = time.monotonic()
             img_bytes = await self.fetcher.fetch(item)
             metrics.download_sec_sum += time.monotonic() - t0
             if not img_bytes:
-                return
+                return                                   # не скачалось — не отмечаем, повтор позже
             metrics.downloaded += 1
 
             async with self.face_sem:
                 t1 = time.monotonic()
-                faces = await self.pool.extract_faces(
-                    img_bytes, self.save_dir, f"w_{idx}", timeout=self.infer_timeout
-                )
+                faces = await self._extract(img_bytes, crop_prefix(item.item_key))
                 metrics.infer_sec_sum += time.monotonic() - t1
 
-            metrics.processed += 1
-            if not faces:
+            if faces is None:                            # таймаут/сбой: фото не проанализировано
+                metrics.retry_later += 1
                 return
-            metrics.faces_extracted += len(faces)
+            metrics.processed += 1
 
             t2 = time.monotonic()
-            saved_ids = await self.store.upsert_faces_batch(
-                item.item_key, faces, group_key=item.group_key
-            )
+            if faces:
+                metrics.faces_extracted += len(faces)
+                saved_ids = await self.store.upsert_faces_batch(
+                    item.item_key, faces, group_key=item.group_key
+                )
+                metrics.faces_saved += len(saved_ids)
+            else:
+                mark = getattr(self.store, "mark_processed", None)
+                if mark is not None:                     # фото без лиц больше не обрабатывать
+                    await mark(item.item_key, 0)
             metrics.db_sec_sum += time.monotonic() - t2
-            metrics.faces_saved += len(saved_ids)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -238,22 +269,43 @@ class IngestPipeline:
             metrics.finished_at = time.monotonic()
             return metrics
 
+        work: asyncio.Queue = asyncio.Queue(maxsize=max(2 * self.batch_size, self.concurrency))
+        n_consumers = max(1, min(self.concurrency, len(items)))
+        done = object()
+
+        async def producer():
+            try:
+                for offset in range(0, len(items), self.batch_size):
+                    chunk = items[offset:offset + self.batch_size]
+                    if self.skip_existing:
+                        unseen = set(await self.store.filter_unprocessed_keys([i.item_key for i in chunk]))
+                        todo = [i for i in chunk if i.item_key in unseen]
+                        metrics.skipped_existing += len(chunk) - len(todo)
+                    else:
+                        todo = list(chunk)
+                    for item in todo:
+                        await work.put(item)
+            finally:
+                for _ in range(n_consumers):
+                    await work.put(done)
+
+        async def consumer():
+            while True:
+                item = await work.get()
+                if item is done:
+                    return
+                await self._process_one(item, metrics)
+
         async with self.fetcher:
-            for offset in range(0, len(items), self.batch_size):
-                chunk = items[offset:offset + self.batch_size]
-                if self.skip_existing:
-                    unseen = set(await self.store.filter_unprocessed_keys([i.item_key for i in chunk]))
-                    todo = [i for i in chunk if i.item_key in unseen]
-                    metrics.skipped_existing += len(chunk) - len(todo)
-                else:
-                    todo = list(chunk)
-
-                if not todo:
-                    continue
-
-                await asyncio.gather(
-                    *(self._process_one(item, offset + j, metrics) for j, item in enumerate(todo))
-                )
+            prod = asyncio.create_task(producer())
+            consumers = [asyncio.create_task(consumer()) for _ in range(n_consumers)]
+            try:
+                await asyncio.gather(prod, *consumers)
+            except BaseException:
+                for t in [prod, *consumers]:
+                    t.cancel()
+                await asyncio.gather(prod, *consumers, return_exceptions=True)
+                raise
 
         metrics.finished_at = time.monotonic()
         return metrics

@@ -13,6 +13,9 @@
 | `semaphors.py` | Общие семафоры и пул процессов `MATH_POOL` |
 | `download_image.py` | Скачивание картинок (aiohttp) с лимитом размера |
 | `exact_search.py` | Точный поиск полным перебором (сервис + клиент) |
+| `pg_store.py` | Хранение и поиск в PostgreSQL + pgvector, очередь синхронизации с точным поиском |
+| `worker_pipeline.py` | Потоковый конвейер загрузки новых фото |
+| `bench_pipeline.py` | Замер всего конвейера (загрузка + поиск под нагрузкой) |
 | `bench.py` | Замер скорости обработки, подбор `FACE_WORKERS` |
 | `tools/adaface_tool.py` | Проверка модели, INT8, динамический батч, проверка на размеченных лицах |
 
@@ -53,12 +56,18 @@
 * Ошибки и таймаут **не бросают исключение**: возвращается `[]`, ошибка пишется в лог.
 * Таймаут считается с момента начала обработки (ожидание в очереди не считается).
 
+### `await pool.extract_faces_checked(img_bytes, save_dir, prefix, timeout=30.0) -> list | None`
+Как `extract_faces`, но различает исходы: `list` (в т.ч. `[]` — лиц нет или файл не изображение) или
+`None` — таймаут/сбой, фото **не** проанализировано (повторить позже, не отмечать обработанным).
+
 ### `await pool.extract_search_face(image_path, save_dir, prefix, timeout=30.0) -> dict | None`
 Самое крупное лицо на фото-эталоне (для поиска).
 
 * `image_path` — путь к файлу на диске.
 * Возвращает `{"embedding": [512 float], "crop_path": str}` или `None` (лицо не найдено / ошибка).
 * Если на 320 px лицо не найдено, автоматически пробует улучшение контраста (CLAHE) и 640 px.
+* Получает следующий свободный воркер вне очереди (раньше массовой обработки), но массовую
+  обработку на остальных воркерах не останавливает.
 
 ### `await pool.compare_two_faces(image_path_1, image_path_2, save_dir, prefix, timeout=30.0) -> dict`
 Сравнение двух фото 1-на-1.
@@ -150,15 +159,60 @@ python exact_search.py stats   --store DIR
 python exact_search.py compact --store DIR        # только при ОСТАНОВЛЕННОМ сервисе
 ```
 
+## pg_store.py (PostgreSQL + pgvector)
+
+```python
+store = VectorStore(dsn=None, *, table_name="face_vectors", exact_url=None, exact_enabled=None)
+await store.connect(ensure_schema=True, ensure_hnsw=False, exact_sync=True)
+await store.close()
+```
+* `connect` — пулы `pool` (запись) и `search_pool` (поиск); служебные таблицы `<table>_items`,
+  `<table>_exact_outbox`; при `FACE_EXACT_ENABLED=1` запускает фоновую досылку очереди.
+  HNSW строит только при `ensure_hnsw=True` и таблице < 1 млн строк.
+* `await store.filter_unprocessed_keys(keys) -> list[str]` — какие фото ещё не обработаны
+  (учитывает и фото без лиц, и старые строки без записи в `_items`).
+* `await store.upsert_faces_batch(item_key, faces, group_key=None, match_threshold=0.4) -> list[int]` —
+  лица одного фото одной транзакцией. Похожее лицо того же фото (косинусное расстояние < 0.4)
+  заменяется версией с большим `quality`, кроп проигравшей удаляется. Возвращает id вставленных
+  и обновлённых лиц. Отмечает фото обработанным, ставит лица в очередь точного поиска.
+* `await store.mark_processed(item_key, faces=0)` — отметить фото без лиц.
+* `await store.search_hnsw(embedding, limit=200, max_distance=0.59) -> list[dict]` — поля
+  `id, item_key, group_key, crop_path, quality_score, created_at, similarity`.
+* `await store.search_parallel(embedding, limit=200, exact_threshold=0.41, exact_timeout=900, wait_exact=True)` →
+  `{"results", "hnsw_count", "exact_count", "exact_only_count", "exact_backend", "exact_error",
+  "hnsw_error", "exact_pending"}`; при `wait_exact=False` — сразу результаты HNSW и
+  `"exact_task"` (asyncio.Task с полным результатом).
+* `await store.search_exact(...)`, `search_exact_pg(...)` — только точный поиск (сервис / перебор в PostgreSQL).
+* `await store.cluster_cooccurrences(...)`, `find_mutual_clusters(...)` — кластеры совместных появлений.
+* `await store.cleanup_near_duplicates(days=1, threshold=0.35) -> int` — порциями, под теми же блокировками, что и запись.
+* `await store.exact_sync_once() -> int`, `store.start_exact_sync()`, `await store.exact_outbox_size() -> int` —
+  очередь синхронизации с точным поиском.
+* `InMemoryVectorStore()` — тот же API в памяти (бенчмарки и тесты без PostgreSQL).
+
+## worker_pipeline.py
+
+* `PhotoItem(item_key, source_ref, group_key=None)`.
+* Источники: `LocalDirFetcher` (диск), `HttpFetcher` (URL), `SyntheticFetcher` (шум, для нагрузки).
+* `IngestPipeline(store, fetcher, *, pool=None, save_dir="database_crops", face_sem=None, batch_size=64,
+  infer_timeout=30.0, skip_existing=True, concurrency=None)`; `await pipeline.run(items) -> PipelineMetrics`
+  (`.summary()` — словарь со скоростью и временем этапов; `retry_later` — фото с таймаутом/сбоем).
+* `crop_prefix(item_key) -> str` — уникальный стабильный префикс имени кропа.
+
 ## Переменные окружения
 
 | Переменная | По умолчанию | Смысл | Можно менять? |
 |---|---|---|---|
 | `FACE_ADAFACE_PATH` | `adaface.onnx` рядом с core.py | Модель распознавания | Только на `adaface.onnx` или проверенный INT8 из неё |
 | `FACE_DET_MODEL` | `~/.insightface/models/buffalo_l/det_10g.onnx` | Модель детектора | Только путь |
-| `FACE_WORKERS` | число физических ядер | Параллельных воркеров | Да (подбор через bench.py) |
+| `FACE_WORKERS` | физ. ядра − 2 (при ≥ 6 ядрах), иначе физ. ядра | Параллельных воркеров | Да (подбор через bench.py) |
 | `FACE_INTRA_THREADS` | 1 | Потоков ONNX Runtime на воркер | Да, но 1 — лучшее |
 | `FACE_EXACT_URL` | `http://127.0.0.1:8765` | Адрес сервиса точного поиска | Да |
+| `FACE_EXACT_ENABLED` | 1 | pg_store использует сервис точного поиска (очередь + поиск) | Да: 0, если сервис не развёрнут |
+| `FACE_EXACT_PG_FALLBACK` | 0 | Перебор в PostgreSQL при недоступном сервисе | Только на базах до ~1 млн строк |
+| `FACE_HNSW_EF_SEARCH` | 250 | Полнота/скорость HNSW (поднимается до `limit` автоматически) | Да |
+| `PG_DSN` | — | Строка подключения к PostgreSQL | Да |
+| `FACE_DB_POOL_MIN` / `FACE_DB_POOL_MAX` | 8 / 36 | Пул соединений записи | Да (учитывать `max_connections` сервера) |
+| `FACE_DB_SEARCH_POOL_MIN` / `FACE_DB_SEARCH_POOL_MAX` | 2 / 6 | Пул соединений поиска | Да |
 | `FACE_MAX_FACES_PER_IMAGE` | 0 (без лимита) | Лимит лиц на фото | Да |
 | `FACE_MAX_DOWNLOAD_BYTES` | 26214400 (25 МБ) | Лимит размера скачивания | Да |
 | `FACE_DOWNLOAD_CONCURRENCY` | 45 | `DOWNLOAD_SEM` | Да |

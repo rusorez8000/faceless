@@ -240,7 +240,7 @@ def _fake_pool(n, delay):
         for _ in range(n):
             pool._engines.put(eng)
         pool._executor = core.concurrent.futures.ThreadPoolExecutor(max_workers=n)
-        pool._slots = asyncio.Semaphore(n)
+        pool._slots = core._PrioritySlots(n)
         pool._initialized = True
     return pool, eng, init
 
@@ -464,3 +464,66 @@ def test_ftz_enabled_per_thread():
     t.join()
     assert res["ok"] and res["after"] & 0x8040 == 0x8040
     assert core._mxcsr_get() & 0x8040 != 0x8040 or res["before"] & 0x8040   # главный поток не тронут
+
+
+# ============================================================================ приоритет поиска
+def test_search_priority_does_not_stall_bulk():
+    """Поиск эталона не должен останавливать массовую обработку на свободных воркерах."""
+    class Eng:
+        def get_faces_from_bytes(self, b, d, p, cancel=None):
+            time.sleep(0.05)
+            return [p]
+
+        def extract_search_face(self, path, d, p, cancel=None):
+            time.sleep(0.6)
+            return {"p": p}
+
+    async def main():
+        pool = core.FaceEnginePool(pool_size=4, intra_threads=1)
+        for _ in range(4):
+            pool._engines.put(Eng())
+        pool._executor = core.concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        pool._slots = core._PrioritySlots(4)
+        pool._initialized = True
+        done, stop = [], False
+
+        async def bulk(i):
+            while not stop:
+                await pool.extract_faces(b"x", "/tmp", f"b{i}", timeout=10)
+                done.append(time.monotonic())
+        tasks = [asyncio.ensure_future(bulk(i)) for i in range(8)]
+        await asyncio.sleep(0.3)
+        t0 = time.monotonic()
+        await pool.extract_search_face("q", "/tmp", "q")
+        t1 = time.monotonic()
+        stop = True
+        await asyncio.gather(*tasks)
+        await pool.close()
+        return sum(1 for t in done if t0 < t < t1), t1 - t0
+    during, dur = asyncio.run(main())
+    assert during >= 0.5 * 3 * dur / 0.05, during     # 3 свободных воркера продолжают работу
+
+
+def test_priority_slots_order_and_cancellation():
+    async def main():
+        slots = core._PrioritySlots(1)
+        await slots.acquire()                       # единственный слот занят
+        order = []
+
+        async def waiter(name, high):
+            await slots.acquire(high)
+            order.append(name)
+            slots.release()
+        low = asyncio.ensure_future(waiter("low", False))
+        await asyncio.sleep(0)
+        cancelled = asyncio.ensure_future(waiter("cancelled", True))
+        high = asyncio.ensure_future(waiter("high", True))
+        await asyncio.sleep(0)
+        cancelled.cancel()                          # отмена ожидания не должна терять слот
+        await asyncio.sleep(0)
+        slots.release()
+        await asyncio.gather(low, high)
+        return order, slots.free
+    order, free = asyncio.run(main())
+    assert order == ["high", "low"]                 # приоритетный — первым, хотя пришёл позже
+    assert free == 1                                # слот не потерян

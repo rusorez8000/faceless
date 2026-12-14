@@ -126,9 +126,9 @@ cd /opt/faceless && python3 -m venv venv && venv/bin/pip install --upgrade pip &
 ```bash
 cd /opt/faceless && FACE_DET_MODEL=$HOME/.insightface/models/buffalo_l/det_10g.onnx FACE_ADAFACE_PATH=/opt/faceless/adaface.onnx venv/bin/python -m pytest -q tests
 ```
-Ожидается в последней строке **`0 failed`** (слово `failed` отсутствует). Пример: `34 passed, 7 skipped`.
-7 пропущенных тестов используют фото-примеры из пакета `insightface`; это нормально.
-Чтобы прогнать и их: `venv/bin/pip install insightface`, затем повторить — ожидается `41 passed`.
+Ожидается в последней строке **`0 failed`** (слово `failed` отсутствует). Пример: `39 passed, 13 skipped`.
+Пропущенные тесты: 7 используют фото-примеры из пакета `insightface`, 6 — тестовую базу PostgreSQL
+(раздел 7А.6). Это нормально.
 
 **Если не так:** не исправлять тесты и код; остановиться и прислать вывод целиком.
 
@@ -142,8 +142,10 @@ sudo mkdir -p /etc/faceless && sudo cp /opt/faceless/deploy/faceless.env.example
 Отредактировать `/etc/faceless/faceless.env`:
 * `FACE_ADAFACE_PATH` — абсолютный путь к `adaface.onnx`.
 * `FACE_DET_MODEL` — абсолютный путь к `det_10g.onnx` (шаг 3.4).
-* `FACE_WORKERS` — `8`, если на этой машине НЕ будет сервиса точного поиска; `6`, если будет
-  (он займёт 2 ядра). Точное значение подбирается в шаге 6.2.
+* `FACE_WORKERS` — `8`, если на этой машине НЕ будет сервиса точного поиска и PostgreSQL; `6`,
+  если будут (по умолчанию на машинах с ≥ 6 ядрами берётся «физические ядра − 2»).
+  Точное значение подбирается в шаге 6.2.
+* `FACE_EXACT_ENABLED` — `1`, если развёрнут сервис точного поиска (шаг 9), иначе `0`.
 * Блок «НЕ МЕНЯТЬ» оставить как есть.
 
 ⚠️ Комментарии — только на отдельных строках. `FACE_WORKERS=6  # текст` молча превратится в
@@ -241,6 +243,7 @@ async def process_image(http, url: str, post_id: int, img_index: int):
         ids.append(face_id)
         embs.append(face["embedding"])
     if ids:                             # только если включён сервис точного поиска (шаг 9)
+                                        # и лица хранятся НЕ через pg_store (он синхронизирует сам, 7А.2)
         try:
             await exact_append(http, ids, embs)
         except Exception as e:          # недоступность сервиса не должна ломать загрузку
@@ -283,6 +286,99 @@ full = await exact_search(http, ref["embedding"], threshold=0.28)   # [{"id", "s
    `sum(a*b)` должно быть **≥ 0.98** (обычно ≈ 0.999). Проверить 5–10 таких лиц.
    Если меньше — **остановиться**: нарушено правило 1 или 2.
 3. Поиск HNSW по этому вектору возвращает это же лицо первым.
+
+---
+
+## 7А. Хранение в PostgreSQL (`pg_store.py`) и конвейер (`worker_pipeline.py`)
+
+Этот раздел — если лица хранятся в PostgreSQL + pgvector через `pg_store.VectorStore`.
+Проверено на PostgreSQL 16 + pgvector 0.6.0 (тесты `tests/test_pg_store.py`).
+
+### 7А.1. Подключение
+```python
+from pg_store import VectorStore
+store = VectorStore(dsn=os.environ["PG_DSN"], table_name="face_vectors")
+await store.connect()          # пулы соединений + служебные таблицы
+...
+await store.close()            # обязательно при завершении (останавливает фоновую синхронизацию)
+```
+`connect()` создаёт (если их нет) две служебные таблицы — это безопасно, существующие данные
+не меняются:
+* `<table>_items` — какие фото уже обработаны, включая фото **без лиц**;
+* `<table>_exact_outbox` — очередь синхронизации с сервисом точного поиска.
+
+`connect()` **не строит HNSW-индекс** (по умолчанию `ensure_hnsw=False`; на таблице больше
+1 млн строк не построит и с `True`). Построение индекса на рабочей базе — отдельная ручная
+операция (7А.5).
+
+Если сервис точного поиска (шаг 9) **не** развёрнут, в `/etc/faceless/faceless.env` должно быть
+`FACE_EXACT_ENABLED=0`, иначе очередь синхронизации будет копиться.
+
+### 7А.2. Загрузка новых фото
+Готовый конвейер: `worker_pipeline.IngestPipeline(store, fetcher).run(items)`. Он сам:
+* пропускает уже обработанные фото (`filter_unprocessed_keys`), включая фото без лиц;
+* даёт кропам уникальные имена от `item_key` (`crop_prefix`);
+* различает «лиц нет» (фото отмечается обработанным) и «таймаут/сбой» (фото будет повторено);
+* обрабатывает фото непрерывным потоком, без ожидания конца пачки.
+
+Если пишете загрузку сами — повторить эти четыре пункта:
+```python
+from worker_pipeline import crop_prefix
+faces = await pool.extract_faces_checked(img_bytes, CROPS_DIR, crop_prefix(item_key))
+if faces is None:
+    pass                                   # таймаут/сбой — НЕ отмечать, повторить позже
+elif faces:
+    await store.upsert_faces_batch(item_key, faces, group_key=group_key)
+else:
+    await store.mark_processed(item_key, 0)
+```
+**Не** вызывать `exact_append` вручную: `upsert_faces_batch` сам ставит лица в очередь, а
+фоновая задача (запускается в `connect()`) досылает их в сервис точного поиска. Если сервис
+недоступен, очередь сохраняется в БД и досылается после его возврата. Размер очереди:
+`await store.exact_outbox_size()` (в норме — около нуля).
+
+### 7А.3. Поиск
+* `await store.search_hnsw(embedding, limit=200)` — быстрый поиск (миллисекунды–секунды).
+* `await store.search_parallel(embedding, wait_exact=False)` — сразу результаты HNSW, а
+  `res["exact_task"]` вернёт полный результат с точным поиском (десятки секунд на 100 млн).
+  С `wait_exact=True` ответ ждёт точный поиск целиком — не использовать в интерактивных запросах.
+* `FACE_EXACT_PG_FALLBACK` — перебор в самом PostgreSQL, если сервис точного поиска недоступен.
+  По умолчанию **выключен**: на 100 млн строк это ~6 минут на запрос (замер: 50 тыс. строк —
+  0.18 с) и вытеснение индекса HNSW из памяти. Включать только на базах до ~1 млн строк.
+
+### 7А.4. Первичная загрузка в точный поиск из PostgreSQL
+Сначала выкатить новый код (он начнёт ставить новые лица в очередь), **потом**:
+```bash
+cd /opt/faceless && venv/bin/python tools/load_exact.py --store /data/exact --pg-dsn "$PG_DSN" --table face_vectors
+```
+Писать `iterate_db_batches` в этом случае не нужно. Дальше — шаги 9.3–9.5.
+
+### 7А.5. Ручное обслуживание базы (по решению человека, в часы низкой нагрузки)
+Эти операции долгие. Выполнять **только** по явному решению человека.
+
+1. HNSW-индекс, если его нет (часы на большой таблице; запись не блокируется):
+   ```sql
+   SET maintenance_work_mem = '8GB';
+   SET max_parallel_maintenance_workers = 6;
+   CREATE INDEX CONCURRENTLY idx_face_vectors_hnsw ON face_vectors
+     USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);
+   ```
+2. Хранение векторов в строке (`STORAGE PLAIN`): полный перебор в 3.6 раза быстрее, таблица на 5%
+   меньше (замер). Новые таблицы `connect()` создаёт так сам. Для существующей:
+   `ALTER TABLE face_vectors ALTER COLUMN embedding SET STORAGE PLAIN;` — действует на новые
+   строки сразу; старые перепишутся только при `VACUUM FULL face_vectors` (блокирует таблицу,
+   нужно вдвое больше свободного места) или `pg_repack`. Не обязательно.
+3. Объём для 100 млн лиц: таблица ~210 ГБ + HNSW-индекс ~225 ГБ (индекс хранит копию
+   векторов). В 64 ГБ RAM это не помещается: поиск по HNSW будет читать с диска (NVMe
+   обязателен). Варианты по росту: больше RAM, индекс по `halfvec` (pgvector ≥ 0.7, вдвое меньше),
+   разбиение таблицы.
+
+### 7А.6. Тесты на вашей базе (необязательно)
+На тестовой базе (не рабочей! тесты создают и удаляют таблицы `t_...`):
+```bash
+cd /opt/faceless && FACE_TEST_PG_DSN="postgresql://user:pass@host/test_db" venv/bin/python -m pytest -q tests/test_pg_store.py
+```
+Ожидается `6 passed`.
 
 ---
 
@@ -339,7 +435,9 @@ sudo mkdir -p /data/exact && sudo chown $(whoami) /data/exact && df -h /data/exa
 Требования: id — **целое число** (int64), уникальное для лица; эмбеддинг — 512 чисел.
 Если в БД id — UUID/строки, используйте числовой суррогатный ключ этой же таблицы.
 
-Готовый шаблон — `tools/load_exact.py`. В нём нужно написать **одну** функцию
+Если лица хранятся в PostgreSQL через `pg_store.py` — команда из раздела 7А.4, дальше — шаг 9.3.
+
+Иначе: готовый шаблон — `tools/load_exact.py`. В нём нужно написать **одну** функцию
 `iterate_db_batches` под вашу БД (там есть пример для PostgreSQL + pgvector). Остальное не менять.
 
 Запуск:

@@ -42,6 +42,7 @@ os.environ.setdefault("OPENCV_OPENCL_DEVICE", "disabled")
 os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", str(MAX_PIXELS))
 
 import asyncio
+import collections
 import concurrent.futures
 import hashlib
 import logging
@@ -833,6 +834,52 @@ class FaceEngine:
 # Асинхронный пул
 # =============================================================================
 
+class _PrioritySlots:
+    """Счётный семафор с двумя приоритетами (работает в потоке event loop).
+
+    Приоритет влияет ТОЛЬКО на очередь за следующим освободившимся слотом:
+    запрос поиска встаёт впереди массовой обработки, но не останавливает её на
+    остальных воркерах. release() синхронный — без create_task, который мог быть
+    собран сборщиком мусора и «потерять» слот.
+    """
+
+    def __init__(self, n: int):
+        self._free = int(n)
+        self._waiters = (collections.deque(), collections.deque())   # 0 — высокий, 1 — обычный
+
+    @property
+    def free(self) -> int:
+        return self._free
+
+    async def acquire(self, high: bool = False):
+        hi, lo = self._waiters
+        if self._free > 0 and not hi and (high or not lo):
+            self._free -= 1
+            return
+        fut = asyncio.get_running_loop().create_future()
+        (hi if high else lo).append(fut)
+        try:
+            await fut
+        except asyncio.CancelledError:
+            if fut.done() and not fut.cancelled():
+                self.release()           # слот уже был выдан — вернуть следующему
+            else:
+                try:
+                    (hi if high else lo).remove(fut)
+                except ValueError:
+                    pass
+            raise
+
+    def release(self):
+        for q in self._waiters:
+            while q:
+                fut = q.popleft()
+                if not fut.done():
+                    fut.set_result(None)
+                    return
+        self._free += 1
+
+
 class FaceEnginePool:
     """asyncio-фасад: ограниченный параллелизм, честные таймауты, отдельный executor.
 
@@ -843,6 +890,8 @@ class FaceEnginePool:
     * По таймауту задача получает сигнал отмены, а слот освобождается, только
       когда поток действительно закончил: новые задачи не встают в очередь
       executor-а «за спиной» и не ловят ложный таймаут.
+    * Поиск эталона (extract_search_face) получает следующий свободный воркер вне
+      очереди, массовая обработка при этом продолжается на остальных воркерах.
     """
 
     def __init__(self, pool_size: int = None, intra_threads: int = None):
@@ -851,9 +900,6 @@ class FaceEnginePool:
         self._engines = queue.SimpleQueue()
         self._executor = None
         self._slots = None
-        self._slot_cond = None
-        self._busy_slots = 0
-        self._priority_waiters = 0
         self._initialized = False
         self._init_lock = asyncio.Lock()
         self._closed = False
@@ -887,9 +933,7 @@ class FaceEnginePool:
             self._executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=self.pool_size, thread_name_prefix="face-worker",
                 initializer=ensure_ftz_current_thread)
-            self._slots = asyncio.Semaphore(self.pool_size)
-            self._slot_cond = asyncio.Condition()
-            self._busy_slots = 0
+            self._slots = _PrioritySlots(self.pool_size)
             self._initialized = True
             logger.info("✅ [EnginePool] Готов: %d воркеров", self.pool_size)
 
@@ -904,68 +948,56 @@ class FaceEnginePool:
         except _Cancelled:
             return None
 
-    async def _release_slot_async(self):
-        async with self._slot_cond:
-            self._busy_slots = max(0, self._busy_slots - 1)
-            self._slot_cond.notify_all()
-
     async def _run(self, method: str, args: tuple, timeout: float, default, label: str, prefix: str,
                    high_priority: bool = False):
         if not self._initialized:
             await self._lazy_init()
-        if self._slot_cond is None:
-            self._slot_cond = asyncio.Condition()
         loop = asyncio.get_running_loop()
-
-        if high_priority:
-            self._priority_waiters += 1
+        slots = self._slots
+        await slots.acquire(high_priority)
+        engine = self._engines.get_nowait()
+        cancel = threading.Event()
         try:
-            async with self._slot_cond:
-                while self._busy_slots >= self.pool_size or (not high_priority and self._priority_waiters > 0):
-                    await self._slot_cond.wait()
-                self._busy_slots += 1
+            cf = self._executor.submit(self._call, engine, method, args, cancel)
+        except BaseException:
+            self._engines.put(engine)
+            slots.release()
+            raise
 
-            engine = self._engines.get_nowait()
-            cancel = threading.Event()
+        def _release(_fut):
+            self._engines.put(engine)
             try:
-                cf = self._executor.submit(self._call, engine, method, args, cancel)
-            except BaseException:
-                self._engines.put(engine)
-                await self._release_slot_async()
-                raise
+                loop.call_soon_threadsafe(slots.release)
+            except RuntimeError:     # event loop уже закрыт
+                pass
 
-            def _release(_fut):
-                self._engines.put(engine)
-                try:
-                    loop.call_soon_threadsafe(lambda: asyncio.create_task(self._release_slot_async()))
-                except RuntimeError:     # event loop уже закрыт
-                    pass
-
-            cf.add_done_callback(_release)
-            try:
-                result = await asyncio.wait_for(asyncio.wrap_future(cf), timeout=timeout)
-                return default if result is None else result
-            except asyncio.TimeoutError:
-                cancel.set()
-                logger.warning("⚠️ [EnginePool Timeout] %s %s превысил(а) %s сек. Пропуск.", label, prefix, timeout)
-                return default
-            except asyncio.CancelledError:
-                cancel.set()
-                raise
-            except Exception as e:  # noqa: BLE001 — один битый файл не должен ронять пайплайн
-                logger.error("❌ [EnginePool Error] Сбой (%s) %s (%s): %s",
-                             label, prefix, type(e).__name__, e, exc_info=True)
-                return default
-        finally:
-            if high_priority:
-                async with self._slot_cond:
-                    self._priority_waiters = max(0, self._priority_waiters - 1)
-                    if self._priority_waiters == 0:
-                        self._slot_cond.notify_all()
+        cf.add_done_callback(_release)
+        try:
+            result = await asyncio.wait_for(asyncio.wrap_future(cf), timeout=timeout)
+            return default if result is None else result
+        except asyncio.TimeoutError:
+            cancel.set()
+            logger.warning("⚠️ [EnginePool Timeout] %s %s превысил(а) %s сек. Пропуск.", label, prefix, timeout)
+            return default
+        except asyncio.CancelledError:
+            cancel.set()
+            raise
+        except Exception as e:  # noqa: BLE001 — один битый файл не должен ронять пайплайн
+            logger.error("❌ [EnginePool Error] Сбой (%s) %s (%s): %s",
+                         label, prefix, type(e).__name__, e, exc_info=True)
+            return default
 
     async def extract_faces(self, img_bytes: bytes, save_dir: str, prefix: str, timeout: float = 30.0) -> list:
+        """Все лица на фото. При ошибке или таймауте — [] (как «лиц нет»)."""
         return await self._run("get_faces_from_bytes", (img_bytes, save_dir, prefix),
                                timeout, [], "Обработка фото", prefix, high_priority=False)
+
+    async def extract_faces_checked(self, img_bytes: bytes, save_dir: str, prefix: str,
+                                    timeout: float = 30.0):
+        """Как extract_faces, но различает исходы: list (в т.ч. [] — лиц нет или файл не
+        изображение) или None — таймаут/сбой, фото НЕ проанализировано (повторить позже)."""
+        return await self._run("get_faces_from_bytes", (img_bytes, save_dir, prefix),
+                               timeout, None, "Обработка фото", prefix, high_priority=False)
 
     async def extract_search_face(self, image_path: str, save_dir: str, prefix: str, timeout: float = 30.0) -> dict:
         return await self._run("extract_search_face", (image_path, save_dir, prefix),

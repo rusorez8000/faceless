@@ -1,20 +1,20 @@
 # pg_store.py
 """
-Абстрактный слой хранения и поиска эмбеддингов в PostgreSQL + pgvector.
+Хранение и поиск 512-мерных эмбеддингов в PostgreSQL + pgvector.
 
-Содержит только базовую логику производительности, конкурентности и математики
-(без привязки к предметной области и внешним источникам):
-  * раздельные пулы соединений (`pool` для массовой записи воркеров и
-    `search_pool` для интерактивного поиска);
-  * транзакционные `SET LOCAL hnsw.ef_search` / `enable_seqscan` без утечки
-    настроек в пул соединений;
-  * пакетная вставка/дедупликация с `pg_advisory_xact_lock` по хешу ключа;
-  * параллельный поиск (HNSW + демон `exact_search.py` с автоматическим
-    фолбэком на точный перебор в PostgreSQL без HNSW);
-  * circuit breaker + неблокирующая фоновая синхронизация с `exact_search.py`;
-  * графовая кластеризация совпадений по `group_key` через `face_math` и `MATH_POOL`;
-  * `InMemoryVectorStore` — легковесная заглушка с тем же async API для
-    бенчмарков пайплайна и воркеров без поднятого PostgreSQL.
+* раздельные пулы соединений: `pool` — массовая запись воркеров, `search_pool` —
+  интерактивный поиск (поиск не ждёт освобождения соединений от записи);
+* `SET LOCAL hnsw.ef_search` внутри транзакции — настройки не утекают в пул;
+* запись лиц одного фото — одна транзакция под `pg_advisory_xact_lock(item_key)`:
+  один SELECT строк этого фото (по btree-индексу item_key), сравнение в numpy,
+  одна многострочная вставка. Не зависит от выбора планом HNSW-индекса;
+* таблица `<table>_items` — какие фото уже обработаны, ВКЛЮЧАЯ фото без лиц
+  (иначе они скачиваются и прогоняются через нейросеть при каждом запуске);
+* синхронизация с `exact_search.py` через таблицу-очередь `<table>_exact_outbox`:
+  запись в очередь — в той же транзакции, что и вставка лица; фоновая задача
+  досылает, пока не получится (недоступность сервиса не теряет векторы);
+* двухфазный поиск: результаты HNSW сразу, точный перебор — по готовности;
+* `InMemoryVectorStore` — заглушка с тем же async API для бенчмарков без PostgreSQL.
 """
 
 import asyncio
@@ -50,12 +50,66 @@ __all__ = [
     "advisory_lock_key",
 ]
 
-DEFAULT_MATCH_THRESHOLD = 0.4
+DEFAULT_MATCH_THRESHOLD = 0.4          # косинусное РАССТОЯНИЕ: < 0.4 (сходство > 0.6) — то же лицо в том же фото
+HNSW_AUTO_BUILD_MAX_ROWS = 1_000_000   # выше — HNSW при старте не строим (часы, блокировка)
 
 
 def advisory_lock_key(item_key: str) -> int:
     """Детерминированный 60-битный ключ для pg_advisory_xact_lock."""
     return int(hashlib.md5(item_key.encode("utf-8")).hexdigest()[:15], 16)
+
+
+def _np(v) -> np.ndarray:
+    """Вектор из БД -> numpy float32. pgvector-python >= 0.3 отдаёт объект Vector, а не ndarray."""
+    if hasattr(v, "to_numpy"):
+        v = v.to_numpy()
+    return np.asarray(v, dtype=np.float32).reshape(-1)
+
+
+def _unit(v) -> np.ndarray:
+    v = _np(v)
+    n = float(np.linalg.norm(v))
+    return v / n if n > 1e-12 else v
+
+
+def _remove_files(paths: Sequence[str]):
+    for p in paths:
+        if p:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+def _merge_search(hnsw_rows, hnsw_error, exact_rows, exact_backend, exact_error, limit) -> Dict[str, Any]:
+    merged: Dict[int, Dict[str, Any]] = {}
+    for r in hnsw_rows:
+        rec = dict(r)
+        rec["match_source"] = "hnsw"
+        merged[int(r["id"])] = rec
+    exact_only = 0
+    for r in exact_rows:
+        fid = int(r["id"])
+        if fid in merged:
+            merged[fid]["match_source"] = "both"
+            if float(r.get("similarity", 0.0)) > float(merged[fid].get("similarity", 0.0)):
+                merged[fid]["similarity"] = r["similarity"]
+        else:
+            rec = dict(r)
+            rec["match_source"] = "exact"
+            merged[fid] = rec
+            exact_only += 1
+    results = sorted(merged.values(), key=lambda x: float(x.get("similarity", 0.0)), reverse=True)[:limit]
+    return {
+        "results": results,
+        "hnsw_count": len(hnsw_rows),
+        "exact_count": len(exact_rows),
+        "exact_only_count": exact_only,
+        "exact_backend": exact_backend,
+        "exact_error": exact_error,
+        "hnsw_error": hnsw_error,
+        "exact_pending": False,
+    }
 
 
 class VectorStore:
@@ -83,6 +137,8 @@ class VectorStore:
         if not table_name.replace("_", "").isalnum():
             raise ValueError(f"Недопустимое имя таблицы: {table_name!r}")
         self.table = table_name
+        self.items_table = f"{table_name}_items"
+        self.outbox_table = f"{table_name}_exact_outbox"
 
         self.pool = None
         self.search_pool = None
@@ -94,7 +150,8 @@ class VectorStore:
         self._exact_backoff_sec = float(cfg.env_int("FACE_EXACT_BACKOFF_SEC", 30, lo=1, hi=600))
         self._exact_backoff_until = 0.0
         self._exact_session = None
-        self._bg_sync_tasks = set()
+        self._exact_sync_task = None
+        self._bg_tasks = set()
 
     def _connect_kwargs(self) -> dict:
         if self._dsn:
@@ -126,17 +183,25 @@ class VectorStore:
     def _reset_exact_circuit(self):
         self._exact_backoff_until = 0.0
 
-    def _schedule_exact_sync(self, coro):
-        """Неблокирующая фоновая синхронизация с exact_search (не тормозит воркеры)."""
-        if not self._exact_enabled or self._is_exact_circuit_open() or len(self._bg_sync_tasks) >= 64:
-            coro.close()
-            return
-        task = asyncio.create_task(coro)
-        self._bg_sync_tasks.add(task)
-        task.add_done_callback(self._bg_sync_tasks.discard)
+    def _keep(self, task: asyncio.Task) -> asyncio.Task:
+        """Держим ссылку на фоновую задачу, чтобы её не собрал сборщик мусора."""
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
 
-    async def connect(self, ensure_schema: bool = True, ensure_hnsw: bool = True):
-        """Создаёт раздельные пулы соединений (pool + search_pool) и при необходимости схему."""
+    # --- Подключение и схема --------------------------------------------------
+
+    async def connect(self, ensure_schema: bool = True, ensure_hnsw: bool = False,
+                      exact_sync: bool = True):
+        """Создаёт пулы соединений (pool + search_pool) и при необходимости схему.
+
+        exact_sync=True (по умолчанию) при включённом exact_search запускает фоновую
+        досылку очереди (start_exact_sync) — иначе очередь будет только расти.
+
+        ensure_hnsw=True строит HNSW-индекс, только если его нет и в таблице меньше
+        HNSW_AUTO_BUILD_MAX_ROWS строк (CONCURRENTLY — без блокировки записи). На большой
+        таблице индекс строится отдельно, вручную (часы; docs/DEPLOY.md).
+        """
         if asyncpg is None or register_vector is None:
             raise RuntimeError("Для VectorStore требуются пакеты asyncpg и pgvector")
 
@@ -152,7 +217,14 @@ class VectorStore:
             try:
                 boot = await asyncpg.connect(command_timeout=60, server_settings=server_settings, **conn_kw)
                 try:
-                    await boot.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+                    has_ext = await boot.fetchval("SELECT 1 FROM pg_extension WHERE extname = 'vector'")
+                    if not has_ext:
+                        try:
+                            await boot.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+                        except asyncpg.InsufficientPrivilegeError as e:
+                            raise RuntimeError("Расширение pgvector не установлено, а у пользователя нет прав "
+                                               "на CREATE EXTENSION. Выполните от суперпользователя: "
+                                               "CREATE EXTENSION vector;") from e
                 finally:
                     await boot.close()
 
@@ -184,6 +256,8 @@ class VectorStore:
                     cfg.DB_POOL_MIN, cfg.DB_POOL_MAX, cfg.DB_SEARCH_POOL_MIN, cfg.DB_SEARCH_POOL_MAX,
                 )
                 break
+            except RuntimeError:
+                raise
             except Exception as e:
                 logger.error("❌ [VectorStore] Ошибка подключения (%s): %s (попытка %d/%d)",
                              type(e).__name__, e, attempt, retries)
@@ -192,38 +266,86 @@ class VectorStore:
                 await asyncio.sleep(3)
 
         if ensure_schema:
-            async with self.pool.acquire() as conn:
-                await conn.execute(f"""
-                    CREATE TABLE IF NOT EXISTS {self.table} (
-                        id BIGSERIAL PRIMARY KEY,
-                        item_key TEXT NOT NULL,
-                        group_key TEXT,
-                        crop_path TEXT,
-                        quality_score REAL DEFAULT 0.0,
-                        embedding vector(512) NOT NULL,
-                        created_at TIMESTAMPTZ DEFAULT NOW()
-                    );
-                """)
-                await conn.execute(
-                    f"CREATE INDEX IF NOT EXISTS idx_{self.table}_item_key ON {self.table} (item_key);"
-                )
-                await conn.execute(
-                    f"CREATE INDEX IF NOT EXISTS idx_{self.table}_group_key ON {self.table} (group_key);"
-                )
-                if ensure_hnsw:
-                    await conn.execute(
-                        f"CREATE INDEX IF NOT EXISTS idx_{self.table}_hnsw "
-                        f"ON {self.table} USING hnsw (embedding vector_cosine_ops) "
-                        f"WITH (m = 16, ef_construction = 64);"
-                    )
+            await self._ensure_schema()
+        if ensure_hnsw:
+            await self._ensure_hnsw()
+        if exact_sync and self._exact_enabled:
+            self.start_exact_sync()
+
+    async def _ensure_schema(self):
+        t = self.table
+        async with self.pool.acquire() as conn:
+            existed = await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", t)
+            await conn.execute(f"""
+                CREATE TABLE IF NOT EXISTS {t} (
+                    id BIGSERIAL PRIMARY KEY,
+                    item_key TEXT NOT NULL,
+                    group_key TEXT,
+                    crop_path TEXT,
+                    quality_score REAL DEFAULT 0.0,
+                    embedding vector(512) NOT NULL,
+                    created_at TIMESTAMPTZ DEFAULT NOW()
+                );
+            """)
+            if not existed:
+                # Вектор 512 x float32 = 2 КБ: по умолчанию PostgreSQL выносит его в TOAST, и
+                # каждое чтение вектора — лишнее обращение. PLAIN хранит его в строке:
+                # перебор в 3.6 раза быстрее, таблица на 5% меньше (замер, pgvector 0.6).
+                await conn.execute(f"ALTER TABLE {t} ALTER COLUMN embedding SET STORAGE PLAIN;")
+            else:
+                storage = await conn.fetchval(
+                    "SELECT attstorage FROM pg_attribute WHERE attrelid = $1::regclass AND attname = 'embedding'", t)
+                if isinstance(storage, bytes):          # тип "char" asyncpg отдаёт как bytes
+                    storage = storage.decode()
+                if storage != "p":
+                    logger.info("ℹ️ [VectorStore] %s.embedding хранится в TOAST (storage=%s). Для ускорения "
+                                "см. docs/DEPLOY.md, раздел PostgreSQL (STORAGE PLAIN).", t, storage)
+            await conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{t}_item_key ON {t} (item_key);")
+            await conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{t}_group_key ON {t} (group_key);")
+            await conn.execute(f"""
+                CREATE TABLE IF NOT EXISTS {self.items_table} (
+                    item_key TEXT PRIMARY KEY,
+                    faces INTEGER NOT NULL DEFAULT 0,
+                    processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+            """)
+            await conn.execute(f"""
+                CREATE TABLE IF NOT EXISTS {self.outbox_table} (
+                    seq BIGSERIAL PRIMARY KEY,
+                    face_id BIGINT NOT NULL,
+                    op CHAR(1) NOT NULL
+                );
+            """)
+
+    async def _ensure_hnsw(self):
+        t = self.table
+        async with self.pool.acquire() as conn:
+            has = await conn.fetchval(
+                "SELECT 1 FROM pg_indexes WHERE tablename = $1 AND indexdef ILIKE '%USING hnsw%'", t)
+            if has:
+                return
+            rows = await conn.fetchval("SELECT reltuples::bigint FROM pg_class WHERE oid = $1::regclass", t)
+            if rows is not None and rows > HNSW_AUTO_BUILD_MAX_ROWS:
+                logger.error("❌ [VectorStore] HNSW-индекса на %s нет, а строк ~%d. Автоматически не строю "
+                             "(часы). Постройте вручную: docs/DEPLOY.md, раздел PostgreSQL.", t, rows)
+                return
+            await conn.execute(
+                f"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_{t}_hnsw "
+                f"ON {t} USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);",
+                timeout=6 * 3600,
+            )
 
     async def close(self):
-        if self._bg_sync_tasks:
-            tasks = list(self._bg_sync_tasks)
+        if self._exact_sync_task is not None:
+            self._exact_sync_task.cancel()
+            await asyncio.gather(self._exact_sync_task, return_exceptions=True)
+            self._exact_sync_task = None
+        if self._bg_tasks:
+            tasks = list(self._bg_tasks)
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            self._bg_sync_tasks.clear()
+            self._bg_tasks.clear()
         if self._exact_session is not None and not self._exact_session.closed:
             await self._exact_session.close()
             self._exact_session = None
@@ -234,54 +356,119 @@ class VectorStore:
             await self.pool.close()
             self.pool = None
 
-    # --- Синхронизация с exact_search.py (circuit-broken) --------------------
+    # --- Синхронизация с exact_search.py (через таблицу-очередь) ---------------
 
     async def sync_exact_append(self, ids: Sequence[int], embeddings: Sequence[Sequence[float]]):
-        if not self._exact_enabled or not ids or self._is_exact_circuit_open():
+        """Прямая отправка в exact_search (без очереди). Обычно не нужна: запись лиц сама
+        ставит их в очередь, а start_exact_sync() досылает."""
+        if not self._exact_enabled or not ids:
             return
-        try:
-            from exact_search import exact_append
-            session = self._get_exact_session()
-            await asyncio.wait_for(
-                exact_append(session, list(ids), list(embeddings), url=self._exact_url),
-                timeout=3.0,
-            )
-            self._reset_exact_circuit()
-        except Exception as e:
-            self._trip_exact_circuit()
-            logger.debug("⚠️ [ExactSearch] sync_exact_append пропущен (%s: %s) — пауза %ds",
-                         type(e).__name__, e, int(self._exact_backoff_sec))
+        from exact_search import exact_append
+        await asyncio.wait_for(exact_append(self._get_exact_session(), list(ids), list(embeddings),
+                                            url=self._exact_url), timeout=60.0)
 
     async def sync_exact_delete(self, ids: Sequence[int]):
-        if not self._exact_enabled or not ids or self._is_exact_circuit_open():
+        if not self._exact_enabled or not ids:
             return
-        try:
-            from exact_search import exact_delete
-            session = self._get_exact_session()
-            await asyncio.wait_for(
-                exact_delete(session, list(ids), url=self._exact_url),
-                timeout=3.0,
-            )
-            self._reset_exact_circuit()
-        except Exception as e:
-            self._trip_exact_circuit()
-            logger.debug("⚠️ [ExactSearch] sync_exact_delete пропущен (%s: %s) — пауза %ds",
-                         type(e).__name__, e, int(self._exact_backoff_sec))
+        from exact_search import exact_delete
+        await asyncio.wait_for(exact_delete(self._get_exact_session(), list(ids), url=self._exact_url),
+                               timeout=60.0)
+
+    async def exact_sync_once(self, batch: int = 2000) -> int:
+        """Отправляет в exact_search одну порцию из очереди. Возвращает число обработанных
+        записей очереди. При ошибке сети записи остаются в очереди (повтор позже)."""
+        if not self._exact_enabled:
+            return 0
+        from exact_search import exact_append, exact_delete
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                rows = await conn.fetch(
+                    f"""
+                    SELECT o.seq, o.face_id, o.op, f.embedding
+                    FROM {self.outbox_table} o
+                    LEFT JOIN {self.table} f ON f.id = o.face_id AND o.op = 'a'
+                    ORDER BY o.seq
+                    LIMIT $1
+                    FOR UPDATE OF o SKIP LOCKED;
+                    """,
+                    int(batch),
+                )
+                if not rows:
+                    return 0
+                add_ids, add_embs, del_ids = [], [], []
+                for r in rows:
+                    if r["op"] == "a":
+                        if r["embedding"] is not None:       # уже удалённое лицо — пропускаем
+                            add_ids.append(int(r["face_id"]))
+                            add_embs.append(_np(r["embedding"]))
+                    else:
+                        del_ids.append(int(r["face_id"]))
+                session = self._get_exact_session()
+                if add_ids:
+                    await asyncio.wait_for(exact_append(session, add_ids, add_embs, url=self._exact_url), 60.0)
+                if del_ids:                                   # после добавлений: удаление «побеждает»
+                    await asyncio.wait_for(exact_delete(session, del_ids, url=self._exact_url), 60.0)
+                await conn.execute(f"DELETE FROM {self.outbox_table} WHERE seq = ANY($1::bigint[]);",
+                                   [int(r["seq"]) for r in rows])
+        return len(rows)
+
+    def start_exact_sync(self, interval: float = 1.0, batch: int = 2000):
+        """Запускает фоновую досылку очереди в exact_search (вызвать один раз после connect)."""
+        if not self._exact_enabled or self._exact_sync_task is not None:
+            return
+        self._exact_sync_task = asyncio.create_task(self._exact_sync_loop(interval, batch))
+
+    async def _exact_sync_loop(self, interval: float, batch: int):
+        delay = interval
+        last_log = 0.0
+        while True:
+            try:
+                n = await self.exact_sync_once(batch)
+                delay = interval
+                if n < batch:
+                    await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:   # noqa: BLE001 — сервис недоступен: ждём и повторяем
+                if time.monotonic() - last_log > 60:
+                    logger.warning("⚠️ [ExactSync] exact_search недоступен (%s: %s), очередь сохранена, "
+                                   "повтор через %.0f с", type(e).__name__, e, delay)
+                    last_log = time.monotonic()
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30.0)
+
+    async def exact_outbox_size(self) -> int:
+        return int(await self.pool.fetchval(f"SELECT count(*) FROM {self.outbox_table};"))
 
     # --- Ингест и дедупликация -----------------------------------------------
 
     async def filter_unprocessed_keys(self, item_keys: Sequence[str]) -> List[str]:
-        """Отсеивает уже обработанные item_key одним батч-запросом до скачивания/инференса."""
+        """Отсеивает уже обработанные item_key (включая фото без лиц) одним запросом."""
         if not item_keys:
             return []
         unique_keys = list(dict.fromkeys(item_keys))
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
-                f"SELECT DISTINCT item_key FROM {self.table} WHERE item_key = ANY($1::text[]);",
+                f"""
+                SELECT u.k
+                FROM unnest($1::text[]) AS u(k)
+                WHERE NOT EXISTS (SELECT 1 FROM {self.items_table} i WHERE i.item_key = u.k)
+                  AND NOT EXISTS (SELECT 1 FROM {self.table} f WHERE f.item_key = u.k);
+                """,
                 unique_keys,
             )
-        existing = {r["item_key"] for r in rows}
-        return [k for k in unique_keys if k not in existing]
+        todo = {r["k"] for r in rows}
+        return [k for k in unique_keys if k in todo]
+
+    async def mark_processed(self, item_key: str, faces: int = 0):
+        """Отметить фото обработанным (в т.ч. без лиц), чтобы не обрабатывать повторно."""
+        await self.pool.execute(
+            f"""
+            INSERT INTO {self.items_table} (item_key, faces) VALUES ($1, $2)
+            ON CONFLICT (item_key) DO UPDATE SET faces = EXCLUDED.faces, processed_at = NOW();
+            """,
+            item_key, int(faces),
+        )
 
     async def upsert_faces_batch(
         self,
@@ -290,83 +477,96 @@ class VectorStore:
         group_key: Optional[str] = None,
         match_threshold: float = DEFAULT_MATCH_THRESHOLD,
     ) -> List[int]:
-        """Пакетное сохранение лиц одного изображения в одной транзакции с advisory lock.
+        """Сохранение лиц одного фото в одной транзакции под advisory lock (по item_key).
 
-        Защищает от гонок и дубликатов:
-          * `pg_advisory_xact_lock` сериализует параллельные записи с одинаковым `item_key`;
-          * если похожее лицо (`embedding <=> $2 < match_threshold`) уже есть в этом `item_key`,
-            обновляет вектор и кроп только при более высоком `quality_score`.
+        Если в этом фото уже есть похожее лицо (косинусное расстояние < match_threshold) —
+        оставляется версия с большим quality_score, кроп проигравшей удаляется.
+        Возвращает id сохранённых (вставленных или обновлённых) лиц. Фото отмечается
+        обработанным; при включённом exact_search лица ставятся в очередь синхронизации.
         """
         if not faces_data:
             return []
-
         lock_key = advisory_lock_key(item_key)
-        files_to_delete = []
-        synced_ids = []
-        synced_embs = []
+        files_to_delete: List[str] = []
+        new_faces = [(np.asarray(f["embedding"], dtype=np.float32).reshape(-1),
+                      float(f.get("quality", 0.0)), f.get("crop_path")) for f in faces_data]
 
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 await conn.execute("SELECT pg_advisory_xact_lock($1);", lock_key)
-                for face in faces_data:
-                    emb = face["embedding"]
-                    quality = float(face.get("quality", 0.0))
-                    crop_path = face.get("crop_path")
+                existing = await conn.fetch(
+                    f"SELECT id, quality_score, crop_path, embedding FROM {self.table} WHERE item_key = $1;",
+                    item_key,
+                )
+                recs = [{"id": int(r["id"]), "q": float(r["quality_score"] or 0.0), "crop": r["crop_path"],
+                         "v": _unit(r["embedding"]), "emb": None, "dirty": False} for r in existing]
+                touched: List[dict] = []
+                for raw, q, crop in new_faces:
+                    v = _unit(raw)
+                    best = None
+                    if recs:
+                        sims = np.fromiter((float(r["v"] @ v) for r in recs), dtype=np.float32, count=len(recs))
+                        j = int(sims.argmax())
+                        if 1.0 - float(sims[j]) < match_threshold:
+                            best = recs[j]
+                    if best is None:
+                        rec = {"id": None, "q": q, "crop": crop, "v": v, "emb": raw, "dirty": True}
+                        recs.append(rec)
+                        touched.append(rec)
+                    elif q > best["q"]:
+                        if best["crop"] and best["crop"] != crop:
+                            files_to_delete.append(best["crop"])
+                        best.update(q=q, crop=crop, v=v, emb=raw, dirty=True)
+                        if not any(t is best for t in touched):     # по идентичности: в dict — numpy
+                            touched.append(best)
+                    elif crop and crop != best["crop"]:
+                        files_to_delete.append(crop)
 
-                    row = await conn.fetchrow(
-                        f"""
-                        SELECT id, quality_score, crop_path
-                        FROM {self.table}
-                        WHERE item_key = $1 AND embedding <=> $2 < $3
-                        ORDER BY embedding <=> $2 ASC
-                        LIMIT 1;
-                        """,
-                        item_key, emb, float(match_threshold),
+                gk = group_key or item_key
+                inserts = [r for r in touched if r["id"] is None]
+                if inserts:
+                    values, args = [], []
+                    for i, r in enumerate(inserts):
+                        b = 5 * i
+                        values.append(f"(${b + 1}, ${b + 2}, ${b + 3}, ${b + 4}, ${b + 5})")
+                        args += [item_key, gk, r["crop"], r["q"], r["emb"]]
+                    new_ids = await conn.fetch(
+                        f"INSERT INTO {self.table} (item_key, group_key, crop_path, quality_score, embedding) "
+                        f"VALUES {', '.join(values)} RETURNING id;",
+                        *args,
                     )
-                    if row:
-                        if quality > float(row["quality_score"] or 0.0):
-                            old_crop = row["crop_path"]
-                            if old_crop and old_crop != crop_path:
-                                files_to_delete.append(old_crop)
-                            await conn.execute(
-                                f"""
-                                UPDATE {self.table}
-                                SET embedding = $1, crop_path = $2, quality_score = $3,
-                                    group_key = COALESCE($4, group_key)
-                                WHERE id = $5;
-                                """,
-                                emb, crop_path, quality, group_key, row["id"],
-                            )
-                            synced_ids.append(int(row["id"]))
-                            synced_embs.append(emb)
-                        else:
-                            if crop_path and crop_path != row["crop_path"]:
-                                files_to_delete.append(crop_path)
-                    else:
-                        new_id = await conn.fetchval(
-                            f"""
-                            INSERT INTO {self.table}
-                                (item_key, group_key, crop_path, quality_score, embedding)
-                            VALUES ($1, $2, $3, $4, $5)
-                            RETURNING id;
-                            """,
-                            item_key, group_key or item_key, crop_path, quality, emb,
-                        )
-                        if new_id is not None:
-                            synced_ids.append(int(new_id))
-                            synced_embs.append(emb)
+                    for r, row in zip(inserts, new_ids):
+                        r["id"] = int(row["id"])
+                inserted = {id(r) for r in inserts}
+                for r in touched:
+                    if id(r) in inserted:
+                        continue
+                    await conn.execute(
+                        f"""
+                        UPDATE {self.table}
+                        SET embedding = $1, crop_path = $2, quality_score = $3,
+                            group_key = COALESCE($4, group_key)
+                        WHERE id = $5;
+                        """,
+                        r["emb"], r["crop"], r["q"], group_key, r["id"],
+                    )
+                saved = [r["id"] for r in touched]
+                await conn.execute(
+                    f"""
+                    INSERT INTO {self.items_table} (item_key, faces) VALUES ($1, $2)
+                    ON CONFLICT (item_key) DO UPDATE SET faces = EXCLUDED.faces, processed_at = NOW();
+                    """,
+                    item_key, len(recs),
+                )
+                if saved and self._exact_enabled:
+                    await conn.execute(
+                        f"INSERT INTO {self.outbox_table} (face_id, op) SELECT unnest($1::bigint[]), 'a';",
+                        saved,
+                    )
 
-        for path in files_to_delete:
-            if path and os.path.exists(path):
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-
-        if synced_ids:
-            self._schedule_exact_sync(self.sync_exact_append(synced_ids, synced_embs))
-
-        return synced_ids
+        if files_to_delete:
+            await asyncio.to_thread(_remove_files, files_to_delete)
+        return saved
 
     async def upsert_face(
         self,
@@ -388,8 +588,10 @@ class VectorStore:
         limit: int = 200,
         max_distance: float = 0.59,
     ) -> List[Dict[str, Any]]:
-        """Быстрый поиск по HNSW-индексу на выделенном search_pool с SET LOCAL."""
-        ef_search = int(self._hnsw_ef_search)
+        """Быстрый поиск по HNSW-индексу на выделенном search_pool с SET LOCAL.
+
+        ef_search поднимается до limit: HNSW в pgvector возвращает не больше ef_search строк."""
+        ef_search = max(int(self._hnsw_ef_search), int(limit))
         async with self._get_search_pool().acquire() as conn:
             async with conn.transaction():
                 await conn.execute(f"SET LOCAL hnsw.ef_search = {ef_search};")
@@ -403,7 +605,7 @@ class VectorStore:
                     ORDER BY embedding <=> $1 ASC
                     LIMIT $3;
                     """,
-                    embedding, float(max_distance), int(limit),
+                    np.asarray(embedding, dtype=np.float32), float(max_distance), int(limit),
                 )
         return [dict(r) for r in rows]
 
@@ -414,7 +616,10 @@ class VectorStore:
         limit: int = 200,
         timeout: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
-        """Точный перебор без HNSW напрямую в PostgreSQL (enable_indexscan=off, seqscan=on)."""
+        """Точный перебор без HNSW прямо в PostgreSQL.
+
+        ВНИМАНИЕ: читает всю таблицу. На 100 млн строк это минуты на запрос и вытеснение
+        индекса HNSW из памяти. Для больших баз использовать exact_search.py."""
         max_dist = max(0.0, min(2.0, 1.0 - float(threshold)))
         eff_timeout = min(float(timeout), self._exact_pg_timeout) if timeout else self._exact_pg_timeout
         async with self._get_search_pool().acquire() as conn:
@@ -431,7 +636,7 @@ class VectorStore:
                     ORDER BY embedding <=> $1 ASC
                     LIMIT $3;
                     """,
-                    embedding, max_dist, int(limit), timeout=eff_timeout,
+                    np.asarray(embedding, dtype=np.float32), max_dist, int(limit), timeout=eff_timeout,
                 )
         out = []
         for r in rows:
@@ -476,12 +681,11 @@ class VectorStore:
         timeout: float = 900.0,
     ) -> Tuple[List[Dict[str, Any]], str]:
         service_err = None
-        if self._exact_enabled:
+        if self._exact_enabled and not self._is_exact_circuit_open():
             try:
                 from exact_search import exact_search
-                session = self._get_exact_session()
                 hits = await exact_search(
-                    session,
+                    self._get_exact_session(),
                     embedding,
                     threshold=threshold,
                     top_k=limit,
@@ -493,11 +697,15 @@ class VectorStore:
                     return [], "service"
                 pairs = [(h["id"], h["similarity"]) for h in hits[:limit]]
                 return await self.fetch_by_ids(pairs, match_source="exact"), "service"
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 service_err = f"{type(e).__name__}: {e}"
                 self._trip_exact_circuit()
                 if not self._exact_pg_fallback:
                     raise
+        elif self._exact_enabled:
+            service_err = "circuit open"
 
         if self._exact_pg_fallback:
             logger.info(
@@ -521,72 +729,60 @@ class VectorStore:
         )
         return rows
 
+    async def _exact_or_error(self, embedding, threshold, limit, timeout):
+        try:
+            rows, backend = await self._search_exact_with_backend(
+                embedding, threshold=threshold, limit=limit, timeout=timeout)
+            return list(rows), backend, None
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            logger.warning("⚠️ [ParallelSearch] Точный поиск недоступен (%s), возвращаем HNSW.", err)
+            return [], "none", err
+
     async def search_parallel(
         self,
         embedding: Sequence[float],
         limit: int = 200,
         exact_threshold: float = 0.41,
         exact_timeout: float = 900.0,
+        wait_exact: bool = True,
     ) -> Dict[str, Any]:
-        """Параллельно запускает HNSW и точный перебор, объединяет и дедуплицирует по id."""
-        hnsw_task = self.search_hnsw(embedding, limit=limit)
-        if self._exact_enabled or self._exact_pg_fallback:
-            exact_task = self._search_exact_with_backend(
-                embedding, threshold=exact_threshold, limit=limit, timeout=exact_timeout
-            )
-            hnsw_res, exact_res = await asyncio.gather(hnsw_task, exact_task, return_exceptions=True)
-        else:
-            hnsw_res = await hnsw_task
-            exact_res = RuntimeError("FACE_EXACT_ENABLED=0")
+        """HNSW + точный перебор, объединённые и дедуплицированные по id.
+
+        wait_exact=True — дождаться обоих (время ответа = время точного перебора, на 100 млн —
+        десятки секунд). wait_exact=False — сразу вернуть результаты HNSW (exact_pending=True)
+        и задачу "exact_task", которая вернёт полный объединённый результат.
+        """
+        can_exact = self._exact_enabled or self._exact_pg_fallback
+        exact_coro = self._exact_or_error(embedding, exact_threshold, limit, exact_timeout) if can_exact else None
+        exact_task = self._keep(asyncio.create_task(exact_coro)) if exact_coro else None
 
         hnsw_error = None
-        if isinstance(hnsw_res, Exception):
-            hnsw_error = f"{type(hnsw_res).__name__}: {hnsw_res}"
-            logger.error("❌ [ParallelSearch] HNSW ошибка: %s", hnsw_error, exc_info=hnsw_res)
+        try:
+            hnsw_rows = list(await self.search_hnsw(embedding, limit=limit))
+        except asyncio.CancelledError:
+            if exact_task:
+                exact_task.cancel()
+            raise
+        except Exception as e:
+            hnsw_error = f"{type(e).__name__}: {e}"
+            logger.error("❌ [ParallelSearch] HNSW ошибка: %s", hnsw_error, exc_info=e)
             hnsw_rows = []
-        else:
-            hnsw_rows = list(hnsw_res)
 
-        exact_error = None
-        exact_backend = "none"
-        if isinstance(exact_res, Exception):
-            exact_error = f"{type(exact_res).__name__}: {exact_res}"
-            logger.warning("⚠️ [ParallelSearch] Точный поиск недоступен (%s), возвращаем HNSW.", exact_error)
-            exact_rows = []
-        else:
-            exact_rows, exact_backend = exact_res
-            exact_rows = list(exact_rows)
+        async def finish():
+            if exact_task is None:
+                return _merge_search(hnsw_rows, hnsw_error, [], "none", "FACE_EXACT_ENABLED=0", limit)
+            rows, backend, err = await exact_task
+            return _merge_search(hnsw_rows, hnsw_error, rows, backend, err, limit)
 
-        merged: Dict[int, Dict[str, Any]] = {}
-        for r in hnsw_rows:
-            fid = int(r["id"])
-            rec = dict(r)
-            rec["match_source"] = "hnsw"
-            merged[fid] = rec
-
-        exact_only = 0
-        for r in exact_rows:
-            fid = int(r["id"])
-            if fid in merged:
-                merged[fid]["match_source"] = "both"
-                if float(r.get("similarity", 0.0)) > float(merged[fid].get("similarity", 0.0)):
-                    merged[fid]["similarity"] = r["similarity"]
-            else:
-                rec = dict(r)
-                rec["match_source"] = "exact"
-                merged[fid] = rec
-                exact_only += 1
-
-        results = sorted(merged.values(), key=lambda x: float(x.get("similarity", 0.0)), reverse=True)[:limit]
-        return {
-            "results": results,
-            "hnsw_count": len(hnsw_rows),
-            "exact_count": len(exact_rows),
-            "exact_only_count": exact_only,
-            "exact_backend": exact_backend,
-            "exact_error": exact_error,
-            "hnsw_error": hnsw_error,
-        }
+        if wait_exact:
+            return await finish()
+        partial = _merge_search(hnsw_rows, hnsw_error, [], "pending", None, limit)
+        partial["exact_pending"] = exact_task is not None
+        partial["exact_task"] = self._keep(asyncio.create_task(finish()))
+        return partial
 
     # --- Графовая кластеризация совместных появлений (face_math + MATH_POOL) -
 
@@ -599,9 +795,11 @@ class VectorStore:
     ) -> List[List[Dict[str, Any]]]:
         """Находит все записи с общим group_key и кластеризует соседние эмбеддинги в MATH_POOL."""
         target_distance = 1.0 - float(target_threshold)
+        target = np.asarray(target_embedding, dtype=np.float32)
+        ef_search = max(int(self._hnsw_ef_search), 400, int(max_groups))
         async with self._get_search_pool().acquire() as conn:
             async with conn.transaction():
-                await conn.execute(f"SET LOCAL hnsw.ef_search = {max(int(self._hnsw_ef_search), 400)};")
+                await conn.execute(f"SET LOCAL hnsw.ef_search = {ef_search};")
                 await conn.execute("SET LOCAL enable_seqscan = off;")
                 target_rows = await conn.fetch(
                     f"""
@@ -615,7 +813,7 @@ class VectorStore:
                     ) sub
                     WHERE dist <= $2;
                     """,
-                    target_embedding, target_distance, int(max_groups),
+                    target, target_distance, int(max_groups),
                 )
             group_keys = [r["group_key"] for r in target_rows if r["group_key"]]
             if not group_keys:
@@ -628,7 +826,7 @@ class VectorStore:
                 WHERE group_key = ANY($1::text[])
                   AND (embedding <=> $2) > $3;
                 """,
-                group_keys, target_embedding, target_distance,
+                group_keys, target, target_distance,
             )
 
         if not neighbor_rows:
@@ -637,7 +835,7 @@ class VectorStore:
         faces_dicts = []
         for r in neighbor_rows:
             d = dict(r)
-            d["embedding"] = np.asarray(d["embedding"], dtype=np.float32)
+            d["embedding"] = _np(d["embedding"])
             faces_dicts.append(d)
 
         loop = asyncio.get_running_loop()
@@ -673,59 +871,69 @@ class VectorStore:
                 float(cluster_threshold),
             )
 
-    async def cleanup_near_duplicates(self, days: int = 1, threshold: float = 0.35) -> int:
-        """Удаляет почти-дубликаты за последние N дней внутри одинаковых item_key."""
-        deleted_total = 0
+    async def cleanup_near_duplicates(self, days: int = 1, threshold: float = 0.35, chunk: int = 500) -> int:
+        """Удаляет почти-дубликаты за последние N дней внутри одинаковых item_key.
+
+        Обрабатывает только фото, где за период больше одного лица, порциями по `chunk`
+        item_key (без загрузки всех строк в память), под теми же advisory lock, что и запись."""
         async with self.pool.acquire() as conn:
-            rows = await conn.fetch(
+            key_rows = await conn.fetch(
                 f"""
-                SELECT id, item_key, quality_score, crop_path, embedding
-                FROM {self.table}
+                SELECT item_key FROM {self.table}
                 WHERE created_at >= NOW() - ($1::int * INTERVAL '1 day')
-                ORDER BY item_key, quality_score DESC;
+                GROUP BY item_key HAVING count(*) > 1;
                 """,
                 int(days),
             )
-            by_key: Dict[str, List[dict]] = defaultdict(list)
-            for r in rows:
-                by_key[r["item_key"]].append(dict(r))
-
-            to_delete_ids = []
-            to_delete_crops = []
-            for key_rows in by_key.values():
-                if len(key_rows) < 2:
-                    continue
-                kept = []
-                for r in key_rows:
-                    v = np.asarray(r["embedding"], dtype=np.float32)
-                    n = float(np.linalg.norm(v))
-                    v = v / n if n > 1e-6 else v
-                    if any(1.0 - float(np.dot(v, kv)) < threshold for kv in kept):
-                        to_delete_ids.append(int(r["id"]))
-                        if r.get("crop_path"):
-                            to_delete_crops.append(r["crop_path"])
-                    else:
-                        kept.append(v)
-
-            if to_delete_ids:
+        keys = sorted(r["item_key"] for r in key_rows)
+        deleted_total = 0
+        for start in range(0, len(keys), chunk):
+            part = keys[start:start + chunk]
+            to_delete_ids, to_delete_crops = [], []
+            async with self.pool.acquire() as conn:
                 async with conn.transaction():
                     await conn.execute(
-                        f"DELETE FROM {self.table} WHERE id = ANY($1::bigint[]);",
-                        to_delete_ids,
+                        "SELECT pg_advisory_xact_lock(k) FROM unnest($1::bigint[]) AS k;",
+                        sorted(advisory_lock_key(k) for k in part),
                     )
-                deleted_total = len(to_delete_ids)
-                self._schedule_exact_sync(self.sync_exact_delete(to_delete_ids))
-                for p in to_delete_crops:
-                    if p and os.path.exists(p):
-                        try:
-                            os.remove(p)
-                        except OSError:
-                            pass
+                    rows = await conn.fetch(
+                        f"""
+                        SELECT id, item_key, quality_score, crop_path, embedding
+                        FROM {self.table}
+                        WHERE item_key = ANY($1::text[])
+                          AND created_at >= NOW() - ($2::int * INTERVAL '1 day')
+                        ORDER BY item_key, quality_score DESC;
+                        """,
+                        part, int(days),
+                    )
+                    by_key: Dict[str, List[Any]] = defaultdict(list)
+                    for r in rows:
+                        by_key[r["item_key"]].append(r)
+                    for key_rows_ in by_key.values():
+                        kept: List[np.ndarray] = []
+                        for r in key_rows_:
+                            v = _unit(r["embedding"])
+                            if any(1.0 - float(v @ kv) < threshold for kv in kept):
+                                to_delete_ids.append(int(r["id"]))
+                                if r["crop_path"]:
+                                    to_delete_crops.append(r["crop_path"])
+                            else:
+                                kept.append(v)
+                    if to_delete_ids:
+                        await conn.execute(f"DELETE FROM {self.table} WHERE id = ANY($1::bigint[]);", to_delete_ids)
+                        if self._exact_enabled:
+                            await conn.execute(
+                                f"INSERT INTO {self.outbox_table} (face_id, op) SELECT unnest($1::bigint[]), 'd';",
+                                to_delete_ids,
+                            )
+            if to_delete_crops:
+                await asyncio.to_thread(_remove_files, to_delete_crops)
+            deleted_total += len(to_delete_ids)
         return deleted_total
 
 
 class InMemoryVectorStore:
-    """Абстрактная in-memory заглушка с тем же async API, что и VectorStore.
+    """In-memory заглушка с тем же async API, что и VectorStore.
 
     Позволяет тестировать и тюнить воркеры, семафоры и инференс под железо
     без поднятого сервера PostgreSQL.
@@ -736,6 +944,7 @@ class InMemoryVectorStore:
         self._next_id = 1
         self._rows: Dict[int, Dict[str, Any]] = {}
         self._by_item: Dict[str, List[int]] = defaultdict(list)
+        self._processed: Dict[str, int] = {}
 
     async def connect(self, **_kwargs):
         return None
@@ -743,9 +952,19 @@ class InMemoryVectorStore:
     async def close(self):
         return None
 
+    def start_exact_sync(self, *_a, **_kw):
+        return None
+
+    async def exact_sync_once(self, *_a, **_kw) -> int:
+        return 0
+
     async def filter_unprocessed_keys(self, item_keys: Sequence[str]) -> List[str]:
         async with self._lock:
-            return [k for k in dict.fromkeys(item_keys) if k not in self._by_item]
+            return [k for k in dict.fromkeys(item_keys) if k not in self._processed and k not in self._by_item]
+
+    async def mark_processed(self, item_key: str, faces: int = 0):
+        async with self._lock:
+            self._processed[item_key] = int(faces)
 
     async def upsert_faces_batch(
         self,
@@ -757,26 +976,29 @@ class InMemoryVectorStore:
         if not faces_data:
             return []
         saved = []
+        files_to_delete = []
         async with self._lock:
             existing_ids = self._by_item[item_key]
             for face in faces_data:
-                v = np.asarray(face["embedding"], dtype=np.float32)
-                norm = float(np.linalg.norm(v))
-                if norm > 1e-6:
-                    v = v / norm
+                v = _unit(face["embedding"])
                 quality = float(face.get("quality", 0.0))
+                crop = face.get("crop_path")
                 matched_id = None
+                best = -2.0
                 for eid in existing_ids:
-                    ev = self._rows[eid]["embedding"]
-                    if 1.0 - float(np.dot(v, ev)) < match_threshold:
-                        matched_id = eid
-                        break
-                if matched_id is not None:
-                    if quality > self._rows[matched_id]["quality_score"]:
-                        self._rows[matched_id]["embedding"] = v
-                        self._rows[matched_id]["quality_score"] = quality
-                        self._rows[matched_id]["crop_path"] = face.get("crop_path")
-                        saved.append(matched_id)
+                    sim = float(np.dot(v, self._rows[eid]["embedding"]))
+                    if sim > best:
+                        best, matched_id = sim, eid
+                if matched_id is not None and 1.0 - best < match_threshold:
+                    row = self._rows[matched_id]
+                    if quality > row["quality_score"]:
+                        if row["crop_path"] and row["crop_path"] != crop:
+                            files_to_delete.append(row["crop_path"])
+                        row.update(embedding=v, quality_score=quality, crop_path=crop)
+                        if matched_id not in saved:
+                            saved.append(matched_id)
+                    elif crop and crop != row["crop_path"]:
+                        files_to_delete.append(crop)
                 else:
                     fid = self._next_id
                     self._next_id += 1
@@ -784,12 +1006,15 @@ class InMemoryVectorStore:
                         "id": fid,
                         "item_key": item_key,
                         "group_key": group_key or item_key,
-                        "crop_path": face.get("crop_path"),
+                        "crop_path": crop,
                         "quality_score": quality,
                         "embedding": v,
                     }
                     existing_ids.append(fid)
                     saved.append(fid)
+            self._processed[item_key] = len(existing_ids)
+        if files_to_delete:
+            await asyncio.to_thread(_remove_files, files_to_delete)
         return saved
 
     async def search_hnsw(
@@ -798,22 +1023,23 @@ class InMemoryVectorStore:
         limit: int = 200,
         max_distance: float = 0.59,
     ) -> List[Dict[str, Any]]:
-        q = np.asarray(embedding, dtype=np.float32)
-        n = float(np.linalg.norm(q))
-        if n > 1e-6:
-            q = q / n
+        q = _unit(embedding)
         min_sim = 1.0 - float(max_distance)
         async with self._lock:
             rows = list(self._rows.values())
+        if not rows:
+            return []
+        mat = np.vstack([r["embedding"] for r in rows])
+        sims = mat @ q
+        order = np.argsort(-sims)
         hits = []
-        for r in rows:
-            sim = float(np.dot(q, r["embedding"]))
-            if sim >= min_sim:
-                rec = {k: v for k, v in r.items() if k != "embedding"}
-                rec["similarity"] = sim
-                hits.append(rec)
-        hits.sort(key=lambda x: x["similarity"], reverse=True)
-        return hits[:limit]
+        for i in order[:limit]:
+            if sims[i] < min_sim:
+                break
+            rec = {k: v for k, v in rows[i].items() if k != "embedding"}
+            rec["similarity"] = float(sims[i])
+            hits.append(rec)
+        return hits
 
     async def search_exact_pg(
         self,
@@ -833,22 +1059,13 @@ class InMemoryVectorStore:
         limit: int = 200,
         exact_threshold: float = 0.41,
         exact_timeout: float = 900.0,
+        wait_exact: bool = True,
     ) -> Dict[str, Any]:
         hnsw_rows = await self.search_hnsw(embedding, limit=limit)
         exact_rows = await self.search_exact_pg(embedding, threshold=exact_threshold, limit=limit)
-        by_id = {r["id"]: {**r, "match_source": "both"} for r in hnsw_rows}
-        exact_only = 0
-        for r in exact_rows:
-            if r["id"] not in by_id:
-                by_id[r["id"]] = {**r, "match_source": "exact"}
-                exact_only += 1
-        results = sorted(by_id.values(), key=lambda x: x["similarity"], reverse=True)[:limit]
-        return {
-            "results": results,
-            "hnsw_count": len(hnsw_rows),
-            "exact_count": len(exact_rows),
-            "exact_only_count": exact_only,
-            "exact_backend": "in_memory",
-            "exact_error": None,
-            "hnsw_error": None,
-        }
+        res = _merge_search(hnsw_rows, None, exact_rows, "in_memory", None, limit)
+        if not wait_exact:
+            done = asyncio.get_running_loop().create_future()
+            done.set_result(res)
+            res = dict(res, exact_task=done)
+        return res

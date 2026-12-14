@@ -4,3 +4,6 @@ opencv-python-headless>=4.8
 onnxruntime>=1.17
 aiohttp>=3.9
 uvloop>=0.19; sys_platform != "win32"
+# PostgreSQL + pgvector (pg_store.VectorStore)
+asyncpg>=0.29
+pgvector>=0.2

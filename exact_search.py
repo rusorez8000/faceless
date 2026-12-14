@@ -532,12 +532,13 @@ class ExactService:
 
         async def on_startup(app):
             self._wake = asyncio.Event()
-            app["scan"] = asyncio.create_task(self._scan_loop())
-            app["flush"] = asyncio.create_task(self._flush_loop())
+            self._tasks = [asyncio.create_task(self._scan_loop()),
+                           asyncio.create_task(self._flush_loop())]
 
         async def on_cleanup(app):
-            for key in ("scan", "flush"):
-                app[key].cancel()
+            for task in self._tasks:
+                task.cancel()
+            await asyncio.gather(*self._tasks, return_exceptions=True)
             self.store.flush()
             self.searcher.close()
 
