@@ -16,6 +16,7 @@ __all__ = [
     "LOGICAL_CPUS", "PHYSICAL_CORES", "WORKERS", "INTRA_THREADS", "DET_SIZE",
     "DET_SIZE_FALLBACK", "DET_THRESH", "NMS_THRESH", "MAX_DIM", "MAX_PIXELS",
     "MAX_DOWNLOAD_BYTES", "ADAFACE_PATH", "ADAFACE_SWAP_RB", "ADAFACE_MAX_BATCH",
+    "MAX_FACES_PER_IMAGE", "RETURN_FEATURE_NORM",
     "DET_MODEL_PATH", "MODEL_ROOT", "MODEL_PACK", "ORT_PROVIDERS",
     "JPEG_QUALITY", "MATH_WORKERS", "env_int", "env_bool",
 ]
@@ -122,6 +123,12 @@ ADAFACE_PATH = os.environ.get("FACE_ADAFACE_PATH") or _default_adaface_path()
 # векторы станут несовместимы. Переключать только вместе с переиндексацией.
 ADAFACE_SWAP_RB = env_bool("FACE_ADAFACE_RGB", True)
 ADAFACE_MAX_BATCH = env_int("FACE_ADAFACE_MAX_BATCH", 16, lo=1, hi=256)
+# AdaFace IR-101 стоит ~0.1 с одного ядра на лицо. 0 = без ограничения; N > 0 —
+# на фото толпы эмбеддинги считаются только для N лучших по quality лиц.
+MAX_FACES_PER_IMAGE = env_int("FACE_MAX_FACES_PER_IMAGE", 0, lo=0)
+# Добавлять в результаты "feature_norm" — норму признака AdaFace до нормализации
+# (встроенная оценка качества лица). Выключено: не меняем формат результатов.
+RETURN_FEATURE_NORM = env_bool("FACE_RETURN_FEATURE_NORM", False)
 
 # --- Пул для кластеризации ------------------------------------------------------
 MATH_WORKERS = env_int("FACE_MATH_WORKERS", 2, lo=1, hi=64)

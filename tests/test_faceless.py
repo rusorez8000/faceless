@@ -371,3 +371,94 @@ def test_search_and_compare(engine, tmp_path):
         return out
     out = asyncio.run(main())
     assert out["status"] == "success" and out["level"] == "high" and out["raw_cosine"] > 0.99
+
+
+@needs_models
+def test_feature_norm_and_face_cap(engine, tmp_path, monkeypatch):
+    data = open(os.path.join(_sample_images(), "t1.jpg"), "rb").read()
+    full = engine.get_faces_from_bytes(data, str(tmp_path), "all")
+    assert "feature_norm" not in full[0]                 # формат по умолчанию не меняется
+    monkeypatch.setattr(cfg, "RETURN_FEATURE_NORM", True)
+    monkeypatch.setattr(cfg, "MAX_FACES_PER_IMAGE", 2)
+    capped = engine.get_faces_from_bytes(data, str(tmp_path), "cap")
+    assert len(capped) == 2 and all(r["feature_norm"] > 0 for r in capped)
+    best = sorted((r["quality"] for r in full), reverse=True)[:2]
+    assert sorted((r["quality"] for r in capped), reverse=True) == pytest.approx(best)
+
+
+@needs_models
+def test_embedding_model_id(engine):
+    mid = engine.embedding_model_id
+    assert len(mid) == 16 and mid == engine.embedding_model_id
+    other = core._file_fingerprint([engine.adaface_path + ".data", engine.adaface_path],
+                                   f"rgb={int(not engine.embedder.swap_rb)};crop=224->112")
+    assert other != mid                                   # RGB и BGR — разные пространства
+
+
+def test_missing_external_data_gives_clear_error(tmp_path):
+    onnx = pytest.importorskip("onnx")
+    from onnx import TensorProto, helper, numpy_helper
+    w = numpy_helper.from_array(np.ones((512, 3 * 112 * 112), np.float32), "w")
+    graph = helper.make_graph(
+        [helper.make_node("Flatten", ["input"], ["f"]), helper.make_node("Gemm", ["f", "w"], ["output"], transB=1)],
+        "g", [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 3, 112, 112])],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 512])], [w])
+    path = str(tmp_path / "adaface.onnx")
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    model.ir_version = 10                                 # как у вашей модели
+    onnx.save_model(model, path, save_as_external_data=True,
+                    location="adaface.onnx.data", size_threshold=0)
+    emb = core.AdaFaceEmbedder(core._make_session(path, 1))
+    assert emb.input_name == "input" and emb.dim == 512 and not emb.dynamic_batch
+    os.remove(path + ".data")
+    with pytest.raises(FileNotFoundError, match="adaface.onnx.data"):
+        core._make_session(path, 1)
+
+
+def test_make_dynamic_fixes_hardcoded_reshape(tmp_path):
+    onnx = pytest.importorskip("onnx")
+    import argparse
+    from onnx import TensorProto, helper, numpy_helper
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+    import adaface_tool
+
+    rng = np.random.default_rng(0)
+    w = numpy_helper.from_array(rng.normal(size=(512, 3, 1, 1)).astype(np.float32), "w")
+    shape = numpy_helper.from_array(np.array([1, -1], np.int64), "shape")   # зашитый батч, как в экспорте torch
+    graph = helper.make_graph(
+        [helper.make_node("Conv", ["input", "w"], ["c"]),
+         helper.make_node("GlobalAveragePool", ["c"], ["g"]),
+         helper.make_node("Reshape", ["g", "shape"], ["output"])],
+        "g", [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 3, 112, 112])],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 512])], [w, shape])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    model.ir_version = 10
+    src = str(tmp_path / "adaface.onnx")
+    # как в реальном экспорте: крупные веса во внешнем .data, мелкие тензоры — внутри
+    onnx.save_model(model, src, save_as_external_data=True, location="adaface.onnx.data", size_threshold=1024)
+    assert os.path.exists(src + ".data")
+
+    out = str(tmp_path / "adaface_dyn.onnx")
+    adaface_tool.cmd_make_dynamic(argparse.Namespace(model=src, out=out, crops=None))
+    emb = core.AdaFaceEmbedder(core._make_session(out, 1))
+    assert emb.dynamic_batch
+    faces = [rng.integers(0, 255, (112, 112, 3), dtype=np.uint8) for _ in range(3)]
+    ref = core.AdaFaceEmbedder(core._make_session(src, 1))
+    assert np.allclose(emb.embed(faces), np.vstack([ref.embed([f]) for f in faces]), atol=1e-5)
+
+
+def test_ftz_enabled_per_thread():
+    import platform
+    if not (platform.system() == "Linux" and platform.machine() == "x86_64"):
+        pytest.skip("FTZ через MXCSR — только Linux x86-64")
+    res = {}
+
+    def worker():
+        res["before"] = core._mxcsr_get()
+        res["ok"] = core.ensure_ftz_current_thread()
+        res["after"] = core._mxcsr_get()
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join()
+    assert res["ok"] and res["after"] & 0x8040 == 0x8040
+    assert core._mxcsr_get() & 0x8040 != 0x8040 or res["before"] & 0x8040   # главный поток не тронут

@@ -49,6 +49,35 @@ await pool.close()
 `FACE_ADAFACE_RGB`: оригинальный AdaFace обучен на BGR, а код всегда подавал RGB.
 Не меняйте без полной переиндексации базы — старые и новые эмбеддинги станут несовместимы.
 
+## Модель AdaFace IR-101
+
+Код рассчитан на ваш экспорт: `input [1,3,112,112] -> output [1,512]`, opset 18,
+веса в `adaface.onnx.data` (должен лежать рядом с `adaface.onnx`).
+Распознавание IR-101 — 80–90% времени пайплайна, поэтому все рычаги здесь:
+
+```bash
+# 1. Проверка модели и скорости на этом сервере
+python tools/adaface_tool.py inspect --model adaface.onnx --crops database_crops
+
+# 2. (необязательно) динамический батч: эмбеддинги те же, переиндексация не нужна
+python tools/adaface_tool.py make-dynamic --model adaface.onnx --out adaface_dyn.onnx --crops database_crops
+
+# 3. (необязательно) INT8: калибровка на ваших кропах, отчёт о точности и скорости
+python tools/adaface_tool.py quantize --model adaface_dyn.onnx --crops database_crops --out adaface_int8.onnx
+
+# 4. Проверка на размеченных людях (labeled/<имя>/*.jpg): AUC, TAR/FAR при
+#    порогах вердиктов 0.55/0.40/0.28, рекомендуемые пороги, RGB против BGR
+python tools/adaface_tool.py pairs --model adaface.onnx --labeled labeled
+```
+
+INT8 меняет эмбеддинги (cos с fp32 ≈ 0.99): включать только с переиндексацией базы.
+`FaceEngine.embedding_model_id` — отпечаток модели и предобработки: храните его
+рядом с эмбеддингами, векторы с разными id сравнивать нельзя.
+
+Дополнительно: `FACE_MAX_FACES_PER_IMAGE=N` — эмбеддинги только для N лучших лиц на фото
+(толпа из 50 лиц = 5 с CPU), `FACE_RETURN_FEATURE_NORM=1` — добавить в результаты
+`feature_norm` (норма признака AdaFace — встроенная оценка качества лица).
+
 ## Подбор под сервер
 
 ```bash

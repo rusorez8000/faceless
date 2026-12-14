@@ -66,6 +66,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "FaceEngine", "FaceEnginePool", "get_engine_pool", "decode_image",
     "estimate_norm", "norm_crop", "ScrfdDetector", "AdaFaceEmbedder",
+    "ensure_ftz_current_thread",
     "FACE_MIN_SIZE", "FACE_MIN_BLUR", "FACE_MATCH_THRESHOLD", "MATH_POOL",
     "shutdown_math_pool",
 ]
@@ -276,12 +277,75 @@ def _session_options(intra_threads: int) -> ort.SessionOptions:
     return so
 
 
+_ftz_state = threading.local()
+_MXCSR_FTZ_DAZ = 0x8040          # бит 15 FTZ (flush-to-zero), бит 6 DAZ (denormals-are-zero)
+
+
+def _libm():
+    import ctypes
+    import ctypes.util
+    return ctypes, ctypes.CDLL(ctypes.util.find_library("m") or "libm.so.6")
+
+
+def _mxcsr_get():
+    """MXCSR текущего потока (Linux x86-64, glibc: fenv_t 32 байта, __mxcsr по смещению 28)."""
+    ctypes, libm = _libm()
+    buf = ctypes.create_string_buffer(32)
+    if libm.fegetenv(buf) != 0:
+        return None
+    return int.from_bytes(buf.raw[28:32], "little")
+
+
+def ensure_ftz_current_thread() -> bool:
+    """Включает FTZ/DAZ на текущем потоке (один раз на поток).
+
+    Зачем: на реальных лицах в свёртках IR-101 появляются денормализованные
+    числа, и на x86 каждая операция с ними стоит в десятки раз дороже — замер:
+    1.4 против 3.1 фото/с на одном воркере. Опция ORT
+    session.set_denormal_as_zero включает FTZ лишь на потоке, создавшем
+    ПЕРВУЮ сессию в процессе, — при intra_op_num_threads=1 инференс идёт в
+    потоках нашего пула, где FTZ не было. Численно ничего не меняется:
+    обнуляются только значения < 1.2e-38.
+    """
+    if getattr(_ftz_state, "on", None) is not None:
+        return _ftz_state.on
+    ok = False
+    try:
+        import platform
+        if platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64"):
+            ctypes, libm = _libm()
+            buf = ctypes.create_string_buffer(32)
+            if libm.fegetenv(buf) == 0:
+                mx = int.from_bytes(buf.raw[28:32], "little") | _MXCSR_FTZ_DAZ
+                ctypes.memmove(ctypes.addressof(buf) + 28, mx.to_bytes(4, "little"), 4)
+                ok = libm.fesetenv(buf) == 0 and (_mxcsr_get() or 0) & _MXCSR_FTZ_DAZ == _MXCSR_FTZ_DAZ
+    except Exception as e:  # noqa: BLE001 — не критично: только скорость
+        logger.debug("FTZ/DAZ не включён: %s", e)
+    if not ok:
+        logger.debug("FTZ/DAZ недоступен на этой платформе — возможны замедления на денормалах")
+    _ftz_state.on = ok
+    return ok
+
+
 def _make_session(path: str, intra_threads: int, providers=None) -> ort.InferenceSession:
     providers = providers or cfg.ORT_PROVIDERS
     available = set(ort.get_available_providers())
     chosen = [p for p in providers if p in available] or ["CPUExecutionProvider"]
-    return ort.InferenceSession(path, sess_options=_session_options(intra_threads),
-                                providers=chosen)
+    try:
+        # Путь (а не bytes) обязателен: ORT ищет внешние веса (*.onnx.data)
+        # относительно файла модели и отображает их в память через mmap.
+        return ort.InferenceSession(path, sess_options=_session_options(intra_threads),
+                                    providers=chosen)
+    except Exception as e:
+        # По файлам, а не по тексту ошибки (в тексте есть путь — ненадёжно):
+        # маленький .onnx без соседнего .data = веса лежат отдельно и не найдены.
+        data = path + ".data"
+        if not os.path.exists(data) and os.path.exists(path) and os.path.getsize(path) < 16 * 2**20:
+            raise FileNotFoundError(
+                f"❌ Не удалось загрузить внешние веса модели {path}: {e}. "
+                f"Файл {os.path.basename(data)} должен лежать в той же папке, что и "
+                f"{os.path.basename(path)}, с тем же именем, что при экспорте.") from e
+        raise
 
 
 def _resolve_det_model(path: str) -> str:
@@ -342,6 +406,7 @@ class ScrfdDetector:
     def detect(self, img: np.ndarray, size: int, det_thresh: float = None):
         """-> det (N, 5) [x1, y1, x2, y2, score] по убыванию score, kps (N, 5, 2) | None."""
         thresh = self.det_thresh if det_thresh is None else float(det_thresh)
+        ensure_ftz_current_thread()
         ih, iw = img.shape[:2]
         if ih / float(iw) > 1.0:
             new_h = size
@@ -409,7 +474,15 @@ class ScrfdDetector:
 
 
 class AdaFaceEmbedder:
-    """AdaFace/ArcFace ONNX -> L2-нормированные эмбеддинги, с батчингом."""
+    """AdaFace ONNX -> L2-нормированные эмбеддинги.
+
+    Рассчитан на ваш экспорт AdaFace IR-101: вход `input` [1, 3, 112, 112],
+    выход `output` [1, 512], веса во внешнем файле adaface.onnx.data
+    (загружается через mmap, в памяти один раз на все воркеры).
+    При batch=1 лица считаются по одному. Если модель переведена в динамический
+    батч (tools/adaface_tool.py make-dynamic), лица одного фото идут одним
+    вызовом: замер +0..9% (веса читаются один раз на несколько лиц).
+    """
 
     def __init__(self, session: ort.InferenceSession, swap_rb: bool = True,
                  max_batch: int = 16):
@@ -417,10 +490,16 @@ class AdaFaceEmbedder:
         self.swap_rb = bool(swap_rb)
         self.max_batch = max(1, int(max_batch))
         inp = session.get_inputs()[0]
-        self.input_name = inp.name
-        self.output_name = session.get_outputs()[0].name
+        out = session.get_outputs()[0]
         shape = list(inp.shape)
-        self.dynamic_batch = not isinstance(shape[0], int)
+        if len(shape) != 4 or shape[1] not in (3, "3"):
+            raise ValueError(f"AdaFace: ожидается вход [N, 3, H, W], получено {inp.name} {shape}")
+        if len(out.shape) != 2:
+            raise ValueError(f"AdaFace: ожидается выход [N, D], получено {out.name} {out.shape}")
+        self.input_name = inp.name
+        self.output_name = out.name
+        self.dim = out.shape[1] if isinstance(out.shape[1], int) else None
+        self.dynamic_batch = not isinstance(shape[0], int) or shape[0] > 1
         self.input_size = (shape[3], shape[2]) if all(
             isinstance(x, int) for x in shape[2:4]) else (EMB_SIZE, EMB_SIZE)
         self.input_dtype = np.float16 if "float16" in inp.type else np.float32
@@ -435,10 +514,16 @@ class AdaFaceEmbedder:
         out = self.session.run([self.output_name], {self.input_name: self._blob(faces)})[0]
         return np.asarray(out, dtype=np.float32).reshape(len(faces), -1)
 
-    def embed(self, faces: list) -> np.ndarray:
-        """Список BGR-кропов 112x112 -> (N, D) float32, строки единичной длины."""
+    def embed_with_norms(self, faces: list):
+        """-> (эмбеддинги (N, D) единичной длины, нормы сырых признаков (N,)).
+
+        У AdaFace норма признака до нормализации — встроенная оценка качества
+        лица (на ней построен сам метод). Если экспорт уже нормирует выход,
+        все нормы будут ~1.0.
+        """
         if not faces:
-            return np.empty((0, 0), dtype=np.float32)
+            return np.empty((0, self.dim or 0), dtype=np.float32), np.empty(0, dtype=np.float32)
+        ensure_ftz_current_thread()
         parts = []
         if self.dynamic_batch and len(faces) > 1:
             try:
@@ -451,9 +536,28 @@ class AdaFaceEmbedder:
         if not parts:
             parts = [self._run([f]) for f in faces]
         emb = np.concatenate(parts, axis=0)
-        norms = np.linalg.norm(emb, axis=1, keepdims=True)
-        np.divide(emb, norms, out=emb, where=norms > 0)
-        return emb
+        norms = np.linalg.norm(emb, axis=1)
+        np.divide(emb, norms[:, None], out=emb, where=norms[:, None] > 0)
+        return emb, norms
+
+    def embed(self, faces: list) -> np.ndarray:
+        """Список BGR-кропов 112x112 -> (N, D) float32, строки единичной длины."""
+        return self.embed_with_norms(faces)[0]
+
+
+def _file_fingerprint(paths: list, extra: str) -> str:
+    """sha256 первого существующего файла из paths (+ параметры предобработки).
+
+    Для моделей с внешними весами хешируется .data — сами веса: граф после
+    make-dynamic отличается, но эмбеддинги те же, и id тоже совпадает."""
+    h = hashlib.sha256(extra.encode("utf-8"))
+    for path in paths:
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+                    h.update(chunk)
+            break
+    return h.hexdigest()[:16]
 
 
 # =============================================================================
@@ -538,15 +642,31 @@ class FaceEngine:
         self.embedder = AdaFaceEmbedder(_make_session(ada_path, intra_threads, providers),
                                         swap_rb=cfg.ADAFACE_SWAP_RB,
                                         max_batch=cfg.ADAFACE_MAX_BATCH)
+        self.adaface_path = os.path.abspath(ada_path)
+        self._model_id = None
         # совместимость со старым кодом, который обращался к сессии напрямую
         self.adaface_session = self.embedder.session
         self.input_name = self.embedder.input_name
         self.output_name = self.embedder.output_name
         if warmup:
             self.warmup()
-        logger.info("✅ FaceEngine готов за %.2f с (SCRFD + AdaFace, intra_threads=%d, батч AdaFace: %s)",
-                    time.perf_counter() - t0, intra_threads,
-                    "да" if self.embedder.dynamic_batch else "нет")
+        logger.info("✅ FaceEngine готов за %.2f с (SCRFD + AdaFace %s -> %s, intra_threads=%d, "
+                    "батч AdaFace: %s, каналы: %s)",
+                    time.perf_counter() - t0, self.input_name,
+                    self.embedder.dim, intra_threads,
+                    "да" if self.embedder.dynamic_batch else "нет (batch=1 в модели)",
+                    "RGB" if self.embedder.swap_rb else "BGR")
+
+    @property
+    def embedding_model_id(self) -> str:
+        """Отпечаток пространства эмбеддингов: sha256 файлов модели (+ .data) и
+        предобработки. Храните рядом с эмбеддингами в БД: векторы с разными id
+        (fp32 vs int8, RGB vs BGR, другие веса) сравнивать между собой нельзя."""
+        if self._model_id is None:
+            self._model_id = _file_fingerprint(
+                [self.adaface_path + ".data", self.adaface_path],
+                f"rgb={int(self.embedder.swap_rb)};crop={CROP_SIZE}->{EMB_SIZE}")
+        return self._model_id
 
     def warmup(self):
         """Первый Run в ORT медленный (аллокации арены) — делаем его при старте."""
@@ -580,6 +700,7 @@ class FaceEngine:
         Фильтры: размер bbox >= FACE_MIN_SIZE, резкость (дисперсия Лапласиана)
         >= FACE_MIN_BLUR. cancel — threading.Event для кооперативной отмены.
         """
+        ensure_ftz_current_thread()
         img = decode_image(img_bytes)
         if img is None:
             return []
@@ -607,22 +728,29 @@ class FaceEngine:
             candidates.append((i, face_high, face_small, quality))
         if not candidates:
             return []
+        if 0 < cfg.MAX_FACES_PER_IMAGE < len(candidates):
+            # IR-101 ~ 0.1 с CPU на лицо: на фото толпы считаем только лучшие лица
+            candidates.sort(key=lambda c: c[3], reverse=True)
+            candidates = sorted(candidates[:cfg.MAX_FACES_PER_IMAGE], key=lambda c: c[0])
         _check(cancel)
 
-        embeddings = self.embedder.embed([c[2] for c in candidates])
+        embeddings, norms = self.embedder.embed_with_norms([c[2] for c in candidates])
         _check(cancel)          # отменённая задача не оставляет файлов-сирот
 
         results = []
-        for (i, face_high, _, quality), emb in zip(candidates, embeddings):
+        for (i, face_high, _, quality), emb, feat_norm in zip(candidates, embeddings, norms):
             crop_path = _crop_path(save_dir, f"{prefix}_face_{i}.jpg")
             if not _write_jpeg(crop_path, face_high):
                 logger.error("❌ Ошибка сохранения кропа: %s", crop_path)
                 continue
-            results.append({
+            item = {
                 "embedding": emb.tolist(),
                 "quality": float(quality),
                 "crop_path": crop_path,
-            })
+            }
+            if cfg.RETURN_FEATURE_NORM:
+                item["feature_norm"] = float(feat_norm)
+            results.append(item)
         return results
 
     # ------------------------------------------------------------------ search face
@@ -652,6 +780,7 @@ class FaceEngine:
 
     def extract_search_face(self, image_path: str, save_dir: str, prefix: str, cancel=None):
         """Самое крупное лицо эталонного фото: {"embedding": list, "crop_path": str} | None."""
+        ensure_ftz_current_thread()
         try:
             with open(image_path, "rb") as f:
                 data = f.read()
@@ -668,14 +797,18 @@ class FaceEngine:
         face_high, face_small = self._align(src, kps)
         if face_high is None:
             return None
-        embedding = self.embedder.embed([face_small])[0]
+        embeddings, norms = self.embedder.embed_with_norms([face_small])
+        embedding = embeddings[0]
         _check(cancel)
 
         crop_path = _crop_path(save_dir, f"{prefix}_search_crop.jpg")
         if not _write_jpeg(crop_path, face_high):
             logger.error("❌ Ошибка сохранения эталона поиска: %s", crop_path)
             return None
-        return {"embedding": embedding.tolist(), "crop_path": crop_path}
+        result = {"embedding": embedding.tolist(), "crop_path": crop_path}
+        if cfg.RETURN_FEATURE_NORM:
+            result["feature_norm"] = float(norms[0])
+        return result
 
     # ------------------------------------------------------------------ math (picklable)
     _cluster_contacts_cpu = staticmethod(cluster_contacts)
@@ -735,7 +868,8 @@ class FaceEnginePool:
             for engine in engines:
                 self._engines.put(engine)
             self._executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=self.pool_size, thread_name_prefix="face-worker")
+                max_workers=self.pool_size, thread_name_prefix="face-worker",
+                initializer=ensure_ftz_current_thread)
             self._slots = asyncio.Semaphore(self.pool_size)
             self._initialized = True
             logger.info("✅ [EnginePool] Готов: %d воркеров", self.pool_size)
