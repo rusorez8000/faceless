@@ -167,7 +167,7 @@ def cmd_inspect(args):
         flipped, _ = embed_all(e, [cv2.flip(f, 1) for f in faces])
         res[name] = (float(np.mean(norms)), float(np.mean(np.sum(vecs * flipped, axis=1))))
     normalized = abs(res["RGB"][0] - 1.0) < 1e-3
-    print(f"Выход модели {'уже L2-нормирован' if normalized else 'НЕ нормирован (норма = оценка качества AdaFace)'}")
+    print(f"Выход модели {'уже L2-нормирован' if normalized else 'НЕ нормирован'}")
     current = "RGB" if cfg.ADAFACE_SWAP_RB else "BGR"
     for name, (norm, flip_cos) in res.items():
         mark = " <- текущий" if name == current else ""
@@ -179,16 +179,26 @@ def cmd_inspect(args):
 
 # ----------------------------------------------------------------------------- quantize
 class _Reader:
+    """CalibrationDataReader с поддержкой порций (set_range): ORT вызывает
+    collect_data для каждой порции отдельно и сразу сворачивает её в гистограммы."""
+
     def __init__(self, emb: core.AdaFaceEmbedder, faces: list):
         self.emb = emb
-        self.it = iter(faces)
+        self.faces = faces
+        self.set_range(0, len(faces))
+
+    def __len__(self):
+        return len(self.faces)
+
+    def set_range(self, start_index: int, end_index: int):
+        self.it = iter(self.faces[start_index:end_index])
 
     def get_next(self):
         f = next(self.it, None)
         return None if f is None else {self.emb.input_name: self.emb._blob([f])}
 
     def rewind(self):
-        pass
+        self.set_range(0, len(self.faces))
 
 
 def cmd_quantize(args):
@@ -229,14 +239,27 @@ def cmd_quantize(args):
             # первый Conv (вход-изображение) и последний Gemm/MatMul (эмбеддинг) — в fp32:
             # стоят <2% времени, а дают основную часть ошибки квантизации
             exclude = [compute[0].name] + [n.name for n in compute[-1:] if n.op_type != "Conv"]
+        convs = [n.name for n in compute if n.op_type == "Conv"]
+        # смешанная точность: ещё N первых / последних свёрток в fp32
+        extra_fp32 = convs[1:1 + args.fp32_head] + (convs[-args.fp32_tail:] if args.fp32_tail else [])
+        exclude += [c for c in extra_fp32 if c not in exclude]
         method = {"minmax": CalibrationMethod.MinMax,
                   "percentile": CalibrationMethod.Percentile}[args.method]
-        extra = {"ActivationSymmetric": False, "WeightSymmetric": True}
+        # Калибровка ORT по умолчанию копит активации ВСЕХ кропов в памяти: у IR-101
+        # это ~200 МБ на кроп (400 кропов = 80 ГБ -> OOM). Обрабатываем порциями:
+        # Порциями через CalibStridedMinMax (работает для любого метода, в т.ч. percentile,
+        # который иначе игнорирует CalibMaxIntermediateOutputs).
+        chunk = max(1, min(args.calib_chunk, len(calib)))
+        calib = calib[:len(calib) // chunk * chunk]        # ORT требует кратность порции
+        # (CalibMaxIntermediateOutputs не задаём: при равной порции MinMax очищает
+        # данные внутри порции и падает с "No data is collected".)
+        extra = {"ActivationSymmetric": False, "WeightSymmetric": True,
+                 "CalibStridedMinMax": chunk}
         if args.method == "percentile":
             extra["CalibPercentile"] = args.percentile
         op_types = ["Conv", "Gemm", "MatMul"] + (["Add"] if args.quantize_add else [])
         print(f"Квантизация ({args.method}, per-channel, {', '.join(op_types)}; "
-              f"в fp32: {exclude or 'нет'}) ...")
+              f"в fp32: {len(exclude)} узл.) ...")
         quantize_static(pre, args.out, _Reader(fp, calib), quant_format=QuantFormat.QDQ,
                         op_types_to_quantize=op_types, per_channel=True, reduce_range=reduce_range,
                         activation_type=QuantType.QUInt8, weight_type=QuantType.QInt8,
@@ -279,12 +302,15 @@ def cmd_quantize(args):
     print(f"  задержка: fp32 {lf:.1f} мс, int8 {lq:.1f} мс  (x{lf / lq:.2f})")
     print(f"  {w} воркеров: fp32 {tf:.1f} лиц/с, int8 {tq:.1f} лиц/с  (x{tq / tf:.2f})")
 
-    # Критерии (консервативные): ошибка сходства много меньше зазора между вашими
-    # порогами вердиктов (0.28 / 0.40 / 0.55), решения почти не меняются.
-    ok = (cos.mean() >= 0.985 and np.percentile(cos, 1) >= 0.97
-          and np.percentile(pair_err, 99) <= 0.04 and flips <= 0.01 and nn_top5 >= 0.97)
+    # Критерии. После INT8 база всё равно переиндексируется, поэтому важна не близость
+    # к fp32-векторам того же лица, а сохранение попарных сходств и решений:
+    # ошибка сходства p99 должна быть много меньше зазора между порогами вердиктов
+    # (0.28 / 0.40 / 0.55), решения при FACE_MATCH_THRESHOLD почти не меняются.
+    ok = (np.percentile(pair_err, 99) <= 0.04 and flips <= 0.005 and nn_top5 >= 0.97
+          and cos.mean() >= 0.98)
     print("\nВЕРДИКТ:", "точность приемлема" if ok else "потеря точности слишком велика — "
-          "попробуйте --method minmax, больше --calib или оставьте fp32")
+          "дайте больше разнообразных кропов (--calib 1000+), попробуйте "
+          "--fp32-head/--fp32-tail (смешанная точность) или оставьте fp32")
     if ok:
         print(f"Включение: FACE_ADAFACE_PATH={os.path.abspath(args.out)} — ТОЛЬКО вместе с "
               f"переиндексацией базы (смешивать fp32- и int8-эмбеддинги нельзя).")
@@ -305,25 +331,39 @@ def cmd_make_dynamic(args):
 
     inits = {t.name: t for t in m.graph.initializer}
     consts = {n.output[0]: n for n in m.graph.node if n.op_type == "Constant"}
+
+    def patched(arr):
+        """[1, ...] -> [0, ...]; None, если менять нечего или нельзя."""
+        if arr.ndim != 1 or not arr.size or arr[0] != 1 or (arr[1:] == 0).any():
+            return None
+        arr = arr.copy()
+        arr[0] = 0                                 # 0 = взять размер батча из входа
+        return arr
+
     fixed = 0
     for node in m.graph.node:
         if node.op_type != "Reshape" or len(node.input) < 2:
             continue
-        src = node.input[1]
+        src, done = node.input[1], False
         if src in inits:
-            arr = numpy_helper.to_array(inits[src]).copy()
-            if arr.ndim == 1 and arr.size and arr[0] == 1:
-                arr[0] = 0                         # 0 = взять размер батча из входа
+            arr = patched(numpy_helper.to_array(inits[src]))
+            if arr is not None:
                 inits[src].CopyFrom(numpy_helper.from_array(arr, src))
-                fixed += 1
+                done = True
         elif src in consts:
             for a in consts[src].attribute:
                 if a.name == "value":
-                    arr = numpy_helper.to_array(a.t).copy()
-                    if arr.ndim == 1 and arr.size and arr[0] == 1:
-                        arr[0] = 0
+                    arr = patched(numpy_helper.to_array(a.t))
+                    if arr is not None:
                         a.t.CopyFrom(numpy_helper.from_array(arr, a.t.name))
-                        fixed += 1
+                        done = True
+        if done:
+            # экспортёр torch.export ставит allowzero=1: тогда 0 — буквальный ноль.
+            # Других нулей в форме нет (проверено), так что allowzero=0 безопасен.
+            for a in node.attribute:
+                if a.name == "allowzero":
+                    a.i = 0
+            fixed += 1
     print(f"Вход/выход -> батч N; исправлено Reshape с зашитым батчем: {fixed}")
 
     out = os.path.abspath(args.out)
@@ -445,8 +485,12 @@ def main():
     b.add_argument("--reduce-range", choices=["auto", "on", "off"], default="auto")
     b.add_argument("--quantize-edges", action="store_true", help="квантовать и первый Conv / последний Gemm")
     b.add_argument("--quantize-add", action="store_true", help="квантовать и residual Add")
+    b.add_argument("--fp32-head", type=int, default=0, help="оставить в fp32 ещё N первых Conv")
+    b.add_argument("--fp32-tail", type=int, default=0, help="оставить в fp32 N последних Conv")
     b.add_argument("--seconds", type=float, default=6.0)
     b.add_argument("--seed", type=int, default=0)
+    b.add_argument("--calib-chunk", type=int, default=8,
+                   help="кропов на порцию калибровки (~200 МБ RAM на кроп для IR-101)")
     b.set_defaults(func=cmd_quantize)
 
     d = sub.add_parser("make-dynamic", help="batch=1 -> динамический батч (с проверкой эквивалентности)")

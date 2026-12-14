@@ -428,7 +428,7 @@ def test_make_dynamic_fixes_hardcoded_reshape(tmp_path):
     graph = helper.make_graph(
         [helper.make_node("Conv", ["input", "w"], ["c"]),
          helper.make_node("GlobalAveragePool", ["c"], ["g"]),
-         helper.make_node("Reshape", ["g", "shape"], ["output"])],
+         helper.make_node("Reshape", ["g", "shape"], ["output"], allowzero=1)],   # как torch.export
         "g", [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 3, 112, 112])],
         [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 512])], [w, shape])
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])

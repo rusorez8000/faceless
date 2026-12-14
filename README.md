@@ -70,13 +70,14 @@ python tools/adaface_tool.py quantize --model adaface_dyn.onnx --crops database_
 python tools/adaface_tool.py pairs --model adaface.onnx --labeled labeled
 ```
 
-INT8 меняет эмбеддинги (cos с fp32 ≈ 0.99): включать только с переиндексацией базы.
+INT8 меняет эмбеддинги (у IR-101 cos с fp32 ≈ 0.986): включать только с переиндексацией базы.
+Калибровка идёт порциями (`--calib-chunk`, ~200 МБ RAM на кроп), пик ~3 ГБ.
 `FaceEngine.embedding_model_id` — отпечаток модели и предобработки: храните его
 рядом с эмбеддингами, векторы с разными id сравнивать нельзя.
 
 Дополнительно: `FACE_MAX_FACES_PER_IMAGE=N` — эмбеддинги только для N лучших лиц на фото
-(толпа из 50 лиц = 5 с CPU), `FACE_RETURN_FEATURE_NORM=1` — добавить в результаты
-`feature_norm` (норма признака AdaFace — встроенная оценка качества лица).
+(толпа из 24 лиц = 5 с CPU), `FACE_RETURN_FEATURE_NORM=1` — добавить в результаты
+`feature_norm` (сырая норма признака; у этого экспорта она НЕ отражает качество лица).
 
 ## Подбор под сервер
 
